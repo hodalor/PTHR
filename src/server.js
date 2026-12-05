@@ -30,7 +30,7 @@ const {
   normalizePayrollAutoGenerate,
   generatePayrollForTenantDb,
   runPayrollAutoGenerateForAllTenants,
-  applyPenaltyClearanceToOpenPayroll,
+  recalculateOpenPayrollForEmployee,
 } = require('./services/payrollAutoGenerate');
 
 const PORT = process.env.PORT || 8000;
@@ -57,6 +57,7 @@ const moduleCollections = {
   fingerprint: 'fingerprintRecords',
   'leave-management': 'leaveRequests',
   'payroll-management': 'payrollRecords',
+  'misconduct-records': 'misconductRecords',
   'documents-records': 'documentRecords',
   'reports-analytics': 'reportRecords',
   'auth-roles': 'authRoleRecords',
@@ -156,6 +157,8 @@ const defaultAttendanceSettings = {
   attendanceNoClockInPenaltyPercent: 50,
   attendanceNoClockOutPenaltyPercent: 50,
   attendanceAbsentPenaltyPercent: 100,
+  attendanceAbsentWhenNoRecord: true,
+  attendanceClockInAfterCloseIsAbsent: true,
   attendanceHolidayDates: [],
   shifts: [
     {
@@ -248,7 +251,46 @@ const defaultGeneralSettings = {
     periodEndDay: 30,
     runHourUtc: 1,
   },
+  misconductRules: [],
 };
+
+function normalizeMisconductRules(value) {
+  const seen = new Set();
+  return (Array.isArray(value) ? value : [])
+    .map((rule, index) => {
+      const name = String(rule?.name || '').trim();
+      const amountType = ['fixed', 'percent-daily', 'percent-basic'].includes(String(rule?.amountType || ''))
+        ? String(rule.amountType)
+        : 'fixed';
+      return {
+        id: String(rule?.id || '').trim() || `MISC-${index + 1}`,
+        name,
+        amountType,
+        amount: Math.max(0, toFiniteNumber(rule?.amount, 0)),
+        description: String(rule?.description || '').trim(),
+      };
+    })
+    .filter((rule) => {
+      if (!rule.name || seen.has(rule.id)) {
+        return false;
+      }
+      seen.add(rule.id);
+      return true;
+    });
+}
+
+function computeMisconductAmount(rule, employee, settings) {
+  const amount = Math.max(0, toNumberValue(rule?.amount));
+  const basicPay = Math.max(0, toNumberValue(employee?.basicPay));
+  const workingDays = Math.max(1, Number(employee?.workingDays || settings?.payrollWorkingDays) || 26);
+  if (rule?.amountType === 'percent-basic') {
+    return Math.round(((basicPay * amount) / 100) * 100) / 100;
+  }
+  if (rule?.amountType === 'percent-daily') {
+    return Math.round((((basicPay / workingDays) * amount) / 100) * 100) / 100;
+  }
+  return Math.round(amount * 100) / 100;
+}
 
 let gcsBucket = null;
 
@@ -798,12 +840,13 @@ function buildAttendanceComplianceRows(records, query = {}, context = {}) {
         payrollByEmployeeKey.get(getRecordEmployeeKey(matchedEmployee)) ||
         payrollByEmployeeKey.get(getRecordEmployeeKey(effectiveAttendanceRow)) ||
         null;
-      const basicPay = toNumberValue(payrollProfile?.basicPay || matchedEmployee?.basicPay);
-      const workingDays = Math.max(
-        1,
-        Number(payrollProfile?.workingDays || matchedEmployee?.workingDays || settings?.payrollWorkingDays) || 1
-      );
-      const dailyWage = basicPay > 0 ? basicPay / workingDays : 0;
+      const { dailyWage } = resolveAttendancePayRates({
+        settings,
+        employee: matchedEmployee,
+        payrollProfile,
+        shiftSchedule,
+      });
+      const clockedInAfterClose = Boolean(effectiveAttendanceRow?.clockedInAfterClose);
       const leaveMatch = leaveRows.find((leaveRow) => {
         const leaveEmployeeId = String(leaveRow?.employeeId || '').trim();
         const leaveEmployee = String(leaveRow?.employee || '').trim();
@@ -866,21 +909,23 @@ function buildAttendanceComplianceRows(records, query = {}, context = {}) {
         !exemptNoClockOut &&
         !hasClockOut &&
         (isPastDate || (targetDate === todayIsoDate && nowMinutes >= shiftSchedule.shiftEndWithGraceMinutes));
+      const lateClockInCountsAsAbsent =
+        clockedInAfterClose && !isExempt && !exemptLate && settings?.attendanceClockInAfterCloseIsAbsent !== false;
       const missingCount = Number(countMissingClockIn) + Number(countMissingClockOut);
       const noClockInPenalty =
-        missingCount === 1 && countMissingClockIn
+        !lateClockInCountsAsAbsent && missingCount === 1 && countMissingClockIn
           ? dailyWage * (Math.max(0, Number(settings?.attendanceNoClockInPenaltyPercent) || 0) / 100)
           : 0;
       const noClockOutPenalty =
-        missingCount === 1 && countMissingClockOut
+        !lateClockInCountsAsAbsent && missingCount === 1 && countMissingClockOut
           ? dailyWage * (Math.max(0, Number(settings?.attendanceNoClockOutPenaltyPercent) || 0) / 100)
           : 0;
       const absentPenalty =
-        missingCount >= 2
+        missingCount >= 2 || lateClockInCountsAsAbsent
           ? dailyWage * (Math.max(0, Number(settings?.attendanceAbsentPenaltyPercent) || 0) / 100)
           : 0;
       const pendingClockIn = !isExempt && !hasClockIn && !countMissingClockIn;
-      const lateDeduction = exemptLate ? 0 : lateDeductionBase;
+      const lateDeduction = exemptLate || isExempt || lateClockInCountsAsAbsent ? 0 : lateDeductionBase;
       const penalties = [];
       if (lateDeduction > 0) {
         penalties.push({ type: 'lateness', label: 'Late Clock In', amount: lateDeduction });
@@ -942,6 +987,10 @@ function buildAttendanceComplianceRows(records, query = {}, context = {}) {
         permissionId: String(permissionMatch?.id || ''),
         permissionScope,
         permissionReason: String(permissionMatch?.reason || ''),
+        personalScheduleApplied: Boolean(shiftSchedule.personalScheduleApplied),
+        personalScheduleReason: shiftSchedule.personalScheduleReason || '',
+        clockedInAfterClose,
+        isVirtualRecord: Boolean(attendanceRow?.__virtual),
         leftEarly,
         overtimeMinutes,
         overtimeAmount,
@@ -1249,6 +1298,293 @@ function getAttendancePerformanceListView(records, query = {}, context = {}) {
   };
 }
 
+function listIsoDatesBetween(dateFrom, dateTo, maxDays = 400) {
+  const dates = [];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateFrom || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateTo || ''))) {
+    return dates;
+  }
+  const cursor = new Date(`${dateFrom}T00:00:00Z`);
+  const end = new Date(`${dateTo}T00:00:00Z`);
+  while (cursor <= end && dates.length < maxDays) {
+    dates.push(cursor.toISOString().slice(0, 10));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+/**
+ * Employees who never clocked in have no attendance document for that day, so
+ * the penalty engine would never see them. This adds an empty record for each
+ * active employee on each day the tenant was taking attendance (at least one
+ * clock-in exists that day), so a missed day becomes a full-day absence.
+ */
+async function buildMissingAttendanceDayRecords(db, { records, employees, dateFrom, dateTo, settings, authUser = null }) {
+  if (settings?.attendanceAbsentWhenNoRecord === false) {
+    return [];
+  }
+  const todayIsoDate = getTodayIsoDate();
+  const rangeEnd = String(dateTo || '') > todayIsoDate ? todayIsoDate : String(dateTo || '');
+  const rangeDates = listIsoDatesBetween(dateFrom, rangeEnd);
+  if (rangeDates.length === 0) {
+    return [];
+  }
+  const operatingDates = new Set(
+    (await db.collection('attendanceTime').distinct('date', { date: { $gte: rangeDates[0], $lte: rangeEnd } }))
+      .map((value) => String(value || '').slice(0, 10))
+  );
+  if (operatingDates.size === 0) {
+    return [];
+  }
+  const recordedKeys = new Set();
+  (Array.isArray(records) ? records : []).forEach((record) => {
+    const date = String(record?.date || '').slice(0, 10);
+    const id = String(record?.employeeId || '').trim().toUpperCase();
+    const name = String(record?.employee || '').trim().toLowerCase();
+    if (id) {
+      recordedKeys.add(`id:${id}|${date}`);
+    }
+    if (name) {
+      recordedKeys.add(`name:${name}|${date}`);
+    }
+  });
+  const isEmployeeRole = String(authUser?.role || '').trim().toLowerCase() === 'employee';
+  const selfId = String(authUser?.employeeId || '').trim().toUpperCase();
+  const virtualRows = [];
+  (Array.isArray(employees) ? employees : []).forEach((employee) => {
+    const employeeId = String(employee?.id || '').trim();
+    if (!employeeId || getEmployeeAccessBlockReason(employee)) {
+      return;
+    }
+    if (String(employee?.status || '').trim().toLowerCase() !== 'active') {
+      return;
+    }
+    if (isEmployeeRole && employeeId.toUpperCase() !== selfId) {
+      return;
+    }
+    const startDate = String(employee?.contractStartDate || '').slice(0, 10);
+    const fullName = String(employee?.fullName || '').trim();
+    rangeDates.forEach((date) => {
+      if (!operatingDates.has(date)) {
+        return;
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(startDate) && date < startDate) {
+        return;
+      }
+      if (
+        recordedKeys.has(`id:${employeeId.toUpperCase()}|${date}`) ||
+        (fullName && recordedKeys.has(`name:${fullName.toLowerCase()}|${date}`))
+      ) {
+        return;
+      }
+      virtualRows.push({
+        id: `ABSENT-${employeeId}-${date}`,
+        employeeId,
+        employee: fullName,
+        department: String(employee?.department || ''),
+        date,
+        clockings: [],
+        __virtual: true,
+      });
+    });
+  });
+  return virtualRows;
+}
+
+function buildEmployeeContextMaps(employees) {
+  const employeeById = new Map();
+  const employeeByEmployeeId = new Map();
+  const employeeByName = new Map();
+  (Array.isArray(employees) ? employees : []).forEach((employee) => {
+    if (employee?.id) {
+      employeeById.set(String(employee.id), employee);
+    }
+    if (employee?.employeeId) {
+      employeeByEmployeeId.set(String(employee.employeeId), employee);
+    }
+    if (employee?.fullName) {
+      employeeByName.set(String(employee.fullName), employee);
+    }
+  });
+  return { employeeById, employeeByEmployeeId, employeeByName };
+}
+
+/**
+ * Per-employee attendance deductions for a payroll period, after per-penalty
+ * clearances. Uses the same engine as the compliance and penalty pages so the
+ * payslip always matches what HR sees in Penalty Clearance.
+ */
+function isFullPenaltyClearance(adjustment) {
+  return String(adjustment?.clearanceMode || '').trim().toLowerCase() === 'full';
+}
+
+async function computePayrollAttendanceSummary(db, { periodStart, periodEnd, employees = null } = {}) {
+  const summary = new Map();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(periodStart || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(periodEnd || ''))) {
+    return summary;
+  }
+  const scopedEmployees = Array.isArray(employees) && employees.length > 0 ? employees : null;
+  const allEmployees = scopedEmployees || (await db.collection('employees').find({}).toArray());
+  const employeeClauses = scopedEmployees
+    ? scopedEmployees.flatMap((employee) =>
+        [
+          employee?.id ? { employeeId: String(employee.id) } : null,
+          employee?.fullName ? { employee: String(employee.fullName) } : null,
+        ].filter(Boolean)
+      )
+    : [];
+  const scopeQuery = employeeClauses.length > 0 ? { $or: employeeClauses } : {};
+  const [settingsRecord, records, leaveRows, adjustmentRows] = await Promise.all([
+    db.collection('appSettings').findOne({ _id: 'attendance-rules' }),
+    db.collection('attendanceTime').find({ date: { $gte: periodStart, $lte: periodEnd }, ...scopeQuery }).toArray(),
+    db.collection('leaveRequests').find({ startDate: { $lte: periodEnd }, endDate: { $gte: periodStart }, ...scopeQuery }).toArray(),
+    db.collection('attendancePenaltyAdjustments').find({ date: { $gte: periodStart, $lte: periodEnd }, ...scopeQuery }).toArray(),
+  ]);
+  const settings = normalizeAttendanceSettings(settingsRecord?.value);
+  const virtualRows = await buildMissingAttendanceDayRecords(db, {
+    records,
+    employees: allEmployees,
+    dateFrom: periodStart,
+    dateTo: periodEnd,
+    settings,
+  });
+  const rows = buildAttendanceComplianceRows(
+    [...records, ...virtualRows],
+    { filter: 'All', search: '', sortKey: 'date', sortDirection: 'asc' },
+    {
+      settings,
+      leaveRows,
+      payrollByEmployeeKey: new Map(),
+      ...buildEmployeeContextMaps(allEmployees),
+    }
+  );
+  const clearedByKey = new Map();
+  adjustmentRows.forEach((adjustment) => {
+    const key = [
+      String(adjustment?.employeeId || '').trim().toUpperCase(),
+      String(adjustment?.date || '').trim(),
+      String(adjustment?.penaltyType || '').trim(),
+    ].join('|');
+    const previous = clearedByKey.get(key) || 0;
+    clearedByKey.set(
+      key,
+      isFullPenaltyClearance(adjustment) ? Infinity : previous + Math.max(0, toNumberValue(adjustment?.clearedAmount))
+    );
+  });
+  const fieldByType = {
+    lateness: 'lateDeduction',
+    'no-clock-in': 'noClockInPenalty',
+    'no-clock-out': 'noClockOutPenalty',
+    absent: 'absentPenalty',
+  };
+  rows.forEach((row) => {
+    const employeeKey = String(row?.employeeId || '').trim().toUpperCase();
+    if (!employeeKey) {
+      return;
+    }
+    const current = summary.get(employeeKey) || {
+      lateDeduction: 0,
+      lateMinutes: 0,
+      noClockInPenalty: 0,
+      noClockOutPenalty: 0,
+      absentPenalty: 0,
+      absentDays: 0,
+    };
+    (Array.isArray(row?.penalties) ? row.penalties : []).forEach((penalty) => {
+      const field = fieldByType[String(penalty?.type || '').trim()];
+      if (!field) {
+        return;
+      }
+      const cleared = clearedByKey.get(`${employeeKey}|${String(row.date || '').trim()}|${String(penalty.type).trim()}`) || 0;
+      const outstanding = Math.max(0, Math.max(0, toNumberValue(penalty?.amount)) - cleared);
+      current[field] += outstanding;
+      if (field === 'lateDeduction' && outstanding > 0) {
+        current.lateMinutes += Math.max(0, toNumberValue(row?.lateMinutes));
+      }
+      if (field === 'absentPenalty' && outstanding > 0) {
+        current.absentDays += 1;
+      }
+    });
+    summary.set(employeeKey, current);
+  });
+  return summary;
+}
+
+const payrollAffectingModuleIds = new Set(['attendance-time', 'attendance-penalty-adjustments', 'misconduct-records']);
+
+async function prepareMisconductRecord(db, source, authUser, existingRecord = null) {
+  const record = { ...(source || {}) };
+  const employeeId = String(record.employeeId || '').trim();
+  const date = String(record.date || '').slice(0, 10);
+  const reason = String(record.reason || '').trim();
+  if (!employeeId) {
+    return { error: 'Select the employee for this misconduct.' };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return { error: 'Select the date the misconduct happened.' };
+  }
+  if (!reason) {
+    return { error: 'Reason / details are required for a misconduct record.' };
+  }
+  const employeeRegex = new RegExp(`^${employeeId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  const [employee, generalRecord, attendanceRecord] = await Promise.all([
+    db.collection('employees').findOne({ $or: [{ id: employeeRegex }, { employeeId: employeeRegex }] }),
+    db.collection('appSettings').findOne({ _id: 'general-settings' }),
+    db.collection('appSettings').findOne({ _id: 'attendance-rules' }),
+  ]);
+  if (!employee) {
+    return { error: 'Employee not found.' };
+  }
+  const rules = normalizeMisconductRules(generalRecord?.value?.misconductRules);
+  const ruleId = String(record.ruleId || '').trim();
+  const rule = rules.find((item) => item.id === ruleId) || null;
+  if (!rule && !existingRecord) {
+    return { error: 'Select a misconduct type set up in Settings → Misconduct.' };
+  }
+  const ruleChanged = !existingRecord || String(existingRecord.ruleId || '') !== ruleId;
+  const customAmount = Number(record.customAmount);
+  const amount =
+    Number.isFinite(customAmount) && customAmount > 0
+      ? Math.round(customAmount * 100) / 100
+      : rule && (ruleChanged || !(toNumberValue(record.amount) > 0))
+        ? computeMisconductAmount(rule, employee, normalizeAttendanceSettings(attendanceRecord?.value))
+        : Math.max(0, toNumberValue(record.amount));
+  return {
+    record: {
+      ...record,
+      id: String(record.id || '').trim() || `MISC-${Date.now().toString(36).toUpperCase()}`,
+      employeeId: String(employee.id || employeeId),
+      employee: String(employee.fullName || record.employee || ''),
+      department: String(employee.department || ''),
+      date,
+      ruleId: rule?.id || String(record.ruleId || ''),
+      ruleName: rule?.name || String(record.ruleName || 'Misconduct'),
+      amountType: rule?.amountType || String(record.amountType || 'fixed'),
+      ruleAmount: rule ? rule.amount : toNumberValue(record.ruleAmount),
+      amount: String(amount.toFixed(2)),
+      reason,
+      status: ['Waived', 'Active'].includes(String(record.status || '')) ? String(record.status) : 'Active',
+      recordedBy: String(existingRecord?.recordedBy || authUser?.fullName || authUser?.username || ''),
+    },
+  };
+}
+
+async function recalculatePayrollForRecord(db, record) {
+  const employeeId = String(record?.employeeId || '').trim();
+  const date = String(record?.date || '').slice(0, 10);
+  if (!employeeId || !date) {
+    return;
+  }
+  try {
+    await recalculateOpenPayrollForEmployee(db, {
+      employeeId,
+      date,
+      computeAttendanceSummary: computePayrollAttendanceSummary,
+    });
+  } catch (error) {
+    console.error('Failed to recalculate payroll deductions', error);
+  }
+}
+
 function getAttendancePenaltyListView(records, adjustments = [], query = {}, context = {}) {
   const searchText = String(query.search || '').trim().toLowerCase();
   const statusFilter = String(query.statusFilter || 'Outstanding').trim();
@@ -1291,11 +1627,15 @@ function getAttendancePenaltyListView(records, adjustments = [], query = {}, con
         const penaltyAdjustments = [...(adjustmentsByPenaltyKey.get(penaltyKey) || [])].sort((left, right) =>
           String(right?.actedOn || right?.updatedAt || '').localeCompare(String(left?.actedOn || left?.updatedAt || ''))
         );
-        const clearedAmount = penaltyAdjustments.reduce(
-          (total, adjustment) => total + Math.max(0, toNumberValue(adjustment?.clearedAmount)),
-          0
-        );
-        const outstandingAmount = Math.max(0, Math.max(0, toNumberValue(penalty?.amount)) - clearedAmount);
+        const baseAmount = Math.max(0, toNumberValue(penalty?.amount));
+        const fullyCleared = penaltyAdjustments.some((adjustment) => isFullPenaltyClearance(adjustment));
+        const clearedAmount = fullyCleared
+          ? baseAmount
+          : penaltyAdjustments.reduce(
+              (total, adjustment) => total + Math.max(0, toNumberValue(adjustment?.clearedAmount)),
+              0
+            );
+        const outstandingAmount = fullyCleared ? 0 : Math.max(0, baseAmount - clearedAmount);
         return {
           key: penaltyKey,
           employeeId: row.employeeId,
@@ -2012,7 +2352,17 @@ function normalizeGeneralSettings(payload) {
         source?.idCardDesign?.secondaryColor,
         defaultGeneralSettings.idCardDesign.secondaryColor
       ),
+      companyAddress: String(source?.idCardDesign?.companyAddress || '').trim(),
+      companyPhone: String(source?.idCardDesign?.companyPhone || '').trim(),
+      companyEmail: String(source?.idCardDesign?.companyEmail || '').trim(),
+      companyWebsite: String(source?.idCardDesign?.companyWebsite || '').trim(),
+      companyTagline: String(source?.idCardDesign?.companyTagline || '').trim(),
+      companyRegistrationNumber: String(source?.idCardDesign?.companyRegistrationNumber || '').trim(),
+      payslipFooterNote: String(source?.idCardDesign?.payslipFooterNote || '').trim(),
+      payslipSignatoryName: String(source?.idCardDesign?.payslipSignatoryName || '').trim(),
+      payslipSignatoryTitle: String(source?.idCardDesign?.payslipSignatoryTitle || '').trim(),
     },
+    misconductRules: normalizeMisconductRules(source.misconductRules),
     fingerprintIntegration: {
       mode: String(source?.fingerprintIntegration?.mode || '') === 'live' ? 'live' : 'simulation',
       gatewayUrl: String(source?.fingerprintIntegration?.gatewayUrl || '').trim(),
@@ -2096,6 +2446,8 @@ function normalizeAttendanceSettings(payload) {
       0,
       Number(source.attendanceAbsentPenaltyPercent) || defaultAttendanceSettings.attendanceAbsentPenaltyPercent
     ),
+    attendanceAbsentWhenNoRecord: source.attendanceAbsentWhenNoRecord !== false,
+    attendanceClockInAfterCloseIsAbsent: source.attendanceClockInAfterCloseIsAbsent !== false,
     attendanceHolidayDates: holidayDates,
     shifts: shifts.length > 0 ? shifts : defaultAttendanceSettings.shifts,
   };
@@ -2153,6 +2505,93 @@ function toMinutesFromClock(value) {
   return hours * 60 + minutes;
 }
 
+const personalScheduleDayKeys = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'holiday'];
+
+const attendanceEmployeeScheduleProjection = {
+  basicPay: 1,
+  workingDays: 1,
+  contractStartDate: 1,
+  scheduleCustomEnabled: 1,
+  scheduleWorkDays: 1,
+  scheduleReportTime: 1,
+  scheduleShiftEnd: 1,
+  scheduleExtraGraceInMinutes: 1,
+  scheduleExtraGraceOutMinutes: 1,
+  scheduleAccommodationReason: 1,
+  scheduleValidFrom: 1,
+  scheduleValidTo: 1,
+};
+
+function isTruthyFlag(value) {
+  if (value === true) {
+    return true;
+  }
+  return ['yes', 'true', '1', 'enabled', 'on'].includes(String(value || '').trim().toLowerCase());
+}
+
+function getEmployeePersonalSchedule(employee, dateValue) {
+  if (!employee || !isTruthyFlag(employee.scheduleCustomEnabled)) {
+    return null;
+  }
+  const date = String(dateValue || '').slice(0, 10);
+  const validFrom = String(employee.scheduleValidFrom || '').slice(0, 10);
+  const validTo = String(employee.scheduleValidTo || '').slice(0, 10);
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(validFrom) && date < validFrom) {
+    return null;
+  }
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(validTo) && date > validTo) {
+    return null;
+  }
+  const rawWorkDays = Array.isArray(employee.scheduleWorkDays)
+    ? employee.scheduleWorkDays
+    : String(employee.scheduleWorkDays || '').split(',');
+  const workDays = rawWorkDays
+    .map((day) => String(day || '').trim().toLowerCase())
+    .filter((day) => personalScheduleDayKeys.includes(day));
+  const reportTime = String(employee.scheduleReportTime || '').trim();
+  const shiftEnd = String(employee.scheduleShiftEnd || '').trim();
+  return {
+    workDays,
+    reportTime: toMinutesFromClock(reportTime) === null ? '' : reportTime,
+    shiftEnd: toMinutesFromClock(shiftEnd) === null ? '' : shiftEnd,
+    extraGraceInMinutes: Math.max(0, Number(employee.scheduleExtraGraceInMinutes) || 0),
+    extraGraceOutMinutes: Math.max(0, Number(employee.scheduleExtraGraceOutMinutes) || 0),
+    reason: String(employee.scheduleAccommodationReason || '').trim(),
+  };
+}
+
+function getScheduledShiftMinutes(shiftSchedule) {
+  const start = shiftSchedule?.reportMinutes;
+  const end = shiftSchedule?.shiftEndMinutes;
+  if (start === null || start === undefined || end === null || end === undefined) {
+    return 480;
+  }
+  const diff = end > start ? end - start : end + 24 * 60 - start;
+  return diff > 0 ? diff : 480;
+}
+
+function resolveAttendancePayRates({ settings, employee, payrollProfile, shiftSchedule }) {
+  const basicPay = toNumberValue(payrollProfile?.basicPay || employee?.basicPay);
+  const workingDays = Math.max(
+    1,
+    Number(payrollProfile?.workingDays || employee?.workingDays || settings?.payrollWorkingDays) || 26
+  );
+  const dailyWage = basicPay > 0 ? basicPay / workingDays : 0;
+  const scheduledMinutes = getScheduledShiftMinutes(shiftSchedule);
+  const fixedRate = Math.max(0, Number(settings?.attendanceFixedDeductionPerMinute) || 0);
+  const fixedScope = String(settings?.attendanceFixedScope || 'all');
+  const fixedApplies =
+    fixedScope === 'all' ||
+    (fixedScope === 'department' &&
+      String(employee?.department || '').trim() === String(settings?.attendanceFixedDepartment || '').trim()) ||
+    (fixedScope === 'individual' &&
+      String(employee?.id || '').trim() === String(settings?.attendanceFixedEmployeeId || '').trim());
+  const useFixed = settings?.attendanceCalculationMode === 'fixed' && fixedApplies;
+  const salaryRate = dailyWage > 0 ? dailyWage / scheduledMinutes : 0;
+  const minuteRate = useFixed ? fixedRate : salaryRate > 0 ? salaryRate : fixedRate;
+  return { basicPay, workingDays, dailyWage, scheduledMinutes, minuteRate };
+}
+
 function getShiftScheduleForAttendanceRecord(source, employee, settings) {
   const shiftName = String(employee?.assignedShift || source?.shift || settings?.shifts?.[0]?.name || 'Default').trim();
   const shiftConfig =
@@ -2172,18 +2611,26 @@ function getShiftScheduleForAttendanceRecord(source, employee, settings) {
     overtimePayPerMinute: Math.max(0, Number(shiftConfig?.overtimePayPerMinute) || 0),
   });
   const ruleSource = shiftConfig?.dayRules?.[ruleKey] || fallbackRules[ruleKey];
-  const reportTime = String(ruleSource?.reportTime || shiftConfig?.reportTime || settings?.attendanceReportTime || '').trim();
-  const shiftEnd = String(ruleSource?.shiftEnd || shiftConfig?.shiftEnd || settings?.attendanceShiftEnd || '').trim();
+  const personal = getEmployeePersonalSchedule(employee, scheduleDate);
+  const reportTime =
+    personal?.reportTime ||
+    String(ruleSource?.reportTime || shiftConfig?.reportTime || settings?.attendanceReportTime || '').trim();
+  const shiftEnd =
+    personal?.shiftEnd || String(ruleSource?.shiftEnd || shiftConfig?.shiftEnd || settings?.attendanceShiftEnd || '').trim();
   const reportMinutes = toMinutesFromClock(reportTime);
-  const graceInMinutes = Math.max(0, Number(ruleSource?.graceInMinutes) || 0);
+  const graceInMinutes = Math.max(0, Number(ruleSource?.graceInMinutes) || 0) + (personal?.extraGraceInMinutes || 0);
   const shiftEndMinutes = toMinutesFromClock(shiftEnd);
-  const graceOutMinutes = Math.max(0, Number(ruleSource?.graceOutMinutes) || 0);
+  const graceOutMinutes = Math.max(0, Number(ruleSource?.graceOutMinutes) || 0) + (personal?.extraGraceOutMinutes || 0);
   const overtimeStartAfterMinutes = Math.max(0, Number(ruleSource?.overtimeStartAfterMinutes) || 0);
+  const isWorkingDay =
+    personal && personal.workDays.length > 0 ? personal.workDays.includes(ruleKey) : Boolean(ruleSource?.enabled);
   return {
     shiftName: shiftConfig?.name || shiftName,
     ruleKey,
     isHoliday: ruleKey === 'holiday',
-    isWorkingDay: Boolean(ruleSource?.enabled),
+    isWorkingDay,
+    personalScheduleApplied: Boolean(personal),
+    personalScheduleReason: personal?.reason || '',
     reportTime,
     shiftEnd,
     reportMinutes,
@@ -2853,19 +3300,26 @@ function enrichAttendanceRecordWithContext(payload, context) {
     computedStatus = 'On Leave';
   }
   const status = existingStatus || computedStatus;
-  const deductionRate = Number.isFinite(Number(source.deductionRatePerMinute)) && Number(source.deductionRatePerMinute) > 0
-    ? Number(source.deductionRatePerMinute)
-    : Number.isFinite(Number(settings.attendanceFixedDeductionPerMinute)) && Number(settings.attendanceFixedDeductionPerMinute) > 0
-      ? Number(settings.attendanceFixedDeductionPerMinute)
+  const payrollProfile =
+    context?.payrollByEmployeeKey instanceof Map
+      ? context.payrollByEmployeeKey.get(getRecordEmployeeKey(employee)) ||
+        context.payrollByEmployeeKey.get(getRecordEmployeeKey(source)) ||
+        null
+      : null;
+  const payRates = resolveAttendancePayRates({ settings, employee, payrollProfile, shiftSchedule });
+  const clockedInAfterClose =
+    checkInMinutes !== null &&
+    shiftSchedule.shiftEndMinutes !== null &&
+    shiftSchedule.reportMinutes !== null &&
+    shiftSchedule.shiftEndMinutes > shiftSchedule.reportMinutes &&
+    checkInMinutes >= shiftSchedule.shiftEndMinutes;
+  const deductionRate = payRates.minuteRate;
+  const computedDeduction =
+    deductionRate > 0 && lateMinutes > 0 && !clockedInAfterClose
+      ? Math.min(deductionRate * lateMinutes, payRates.dailyWage > 0 ? payRates.dailyWage : Number.POSITIVE_INFINITY)
       : 0;
-  const existingDeduction = Number(source.deductionAmount);
-  const computedDeduction = deductionRate > 0 && lateMinutes > 0 ? deductionRate * lateMinutes : 0;
-  const deductionAmount =
-    !shiftSchedule.isWorkingDay
-      ? 0
-      : Number.isFinite(existingDeduction) && existingDeduction > 0
-        ? existingDeduction
-        : computedDeduction;
+  const manualDeduction = isTruthyFlag(source.deductionManual) ? Math.max(0, toNumberValue(source.deductionAmount)) : null;
+  const deductionAmount = !shiftSchedule.isWorkingDay ? 0 : manualDeduction !== null ? manualDeduction : computedDeduction;
   return {
     ...source,
     shift: shiftSchedule.shiftName,
@@ -2877,8 +3331,10 @@ function enrichAttendanceRecordWithContext(payload, context) {
     clockings,
     attendanceRuleKey: shiftSchedule.ruleKey,
     isWorkingDay: shiftSchedule.isWorkingDay,
-    deductionRatePerMinute: String(deductionRate),
-    deductionAmount: String(deductionAmount),
+    personalScheduleApplied: shiftSchedule.personalScheduleApplied,
+    clockedInAfterClose,
+    deductionRatePerMinute: String(Math.round(deductionRate * 10000) / 10000),
+    deductionAmount: String(Math.round(deductionAmount * 100) / 100),
   };
 }
 
@@ -4100,6 +4556,7 @@ app.post('/api/payroll/auto-generate', requireAuthenticatedTenantContext, async 
       force,
       payrollMonth,
       updateExisting: req.body?.updateExisting !== false,
+      computeAttendanceSummary: computePayrollAttendanceSummary,
     });
     invalidateTenantReadCaches(req.tenantId, 'payroll-management');
     res.json({ ok: true, ...result });
@@ -4127,15 +4584,28 @@ app.use('/api/modules/:moduleId', async (req, res, next) => {
       return;
     }
     const moduleId = req.params.moduleId;
-    const accessModuleId = moduleId === 'attendance-penalty-adjustments' ? 'attendance-time' : moduleId;
+    const accessModuleIds =
+      moduleId === 'attendance-penalty-adjustments'
+        ? ['attendance-time']
+        : moduleId === 'misconduct-records'
+          ? ['payroll-management', 'attendance-time']
+          : [moduleId];
     if (String(user.role || '').toLowerCase() === 'superadmin' && req.tenantId === 'master') {
       req.authUser = user;
       next();
       return;
     }
     const allowedModules = resolveUserAllowedModulesForTenant({ user, tenant: req.tenant, tenantId: req.tenantId, defaultEmployeeModules });
-    if (!allowedModules.includes(accessModuleId)) {
+    if (!accessModuleIds.some((accessModuleId) => allowedModules.includes(accessModuleId))) {
       res.status(403).json({ error: 'Forbidden: module not enabled for this tenant/user' });
+      return;
+    }
+    if (
+      moduleId === 'misconduct-records' &&
+      req.method !== 'GET' &&
+      String(user.role || '').trim().toLowerCase() === 'employee'
+    ) {
+      res.status(403).json({ error: 'Only HR or admin can record misconduct.' });
       return;
     }
     req.authUser = user;
@@ -4212,6 +4682,16 @@ app.get('/api/modules/:moduleId', async (req, res) => {
           ).toArray()
         : await collection.find({}).sort({ _id: -1 }).limit(500).toArray();
     if (moduleId !== 'attendance-time') {
+      if (moduleId === 'misconduct-records') {
+        const role = String(req.authUser?.role || '').trim().toLowerCase();
+        const selfId = String(req.authUser?.employeeId || '').trim().toUpperCase();
+        const visible =
+          role === 'employee'
+            ? records.filter((row) => String(row?.employeeId || '').trim().toUpperCase() === selfId)
+            : records;
+        res.json({ records: visible });
+        return;
+      }
       if (moduleId === 'loan-records' && String(req.query?.mode || '').trim().toLowerCase() === 'page') {
         const payload = getLoanListView(records, req.query, req.user);
         res.json(setHotReadCache(moduleCacheKey, payload));
@@ -4326,6 +4806,7 @@ app.get('/api/modules/:moduleId', async (req, res) => {
               employeeId: 1,
               fullName: 1,
               assignedShift: 1,
+              ...attendanceEmployeeScheduleProjection,
               department: 1,
               status: 1,
               employmentState: 1,
@@ -4389,6 +4870,7 @@ app.get('/api/modules/:moduleId', async (req, res) => {
               fullName: 1,
               department: 1,
               assignedShift: 1,
+              ...attendanceEmployeeScheduleProjection,
               status: 1,
               employmentState: 1,
               basicPay: 1,
@@ -4461,8 +4943,18 @@ app.get('/api/modules/:moduleId', async (req, res) => {
         }
       });
       const settings = normalizeAttendanceSettings(settingsRecord?.value);
+      const complianceVirtualRows = /^\d{4}-\d{2}-\d{2}$/.test(targetDate)
+        ? await buildMissingAttendanceDayRecords(req.db, {
+            records: rangeRecords,
+            employees,
+            dateFrom: targetDate,
+            dateTo: targetDate,
+            settings,
+            authUser: req.user,
+          })
+        : [];
       const compliancePageView = getAttendanceComplianceListView(
-        rangeRecords,
+        [...rangeRecords, ...complianceVirtualRows],
         req.query,
         {
           settings,
@@ -4520,6 +5012,7 @@ app.get('/api/modules/:moduleId', async (req, res) => {
               fullName: 1,
               department: 1,
               assignedShift: 1,
+              ...attendanceEmployeeScheduleProjection,
               status: 1,
               employmentState: 1,
               basicPay: 1,
@@ -4622,8 +5115,17 @@ app.get('/api/modules/:moduleId', async (req, res) => {
         }
       });
       const settings = normalizeAttendanceSettings(settingsRecord?.value);
+      const penaltyRange = attendanceQuery.date && typeof attendanceQuery.date === 'object' ? attendanceQuery.date : null;
+      const penaltyVirtualRows = await buildMissingAttendanceDayRecords(req.db, {
+        records: rangeRecords,
+        employees,
+        dateFrom: penaltyRange ? penaltyRange.$gte : String(attendanceQuery.date || ''),
+        dateTo: penaltyRange ? penaltyRange.$lte : String(attendanceQuery.date || ''),
+        settings,
+        authUser: req.user,
+      });
       const penaltyPageView = getAttendancePenaltyListView(
-        rangeRecords,
+        [...rangeRecords, ...penaltyVirtualRows],
         adjustmentRows,
         req.query,
         {
@@ -4674,6 +5176,7 @@ app.get('/api/modules/:moduleId', async (req, res) => {
               fullName: 1,
               department: 1,
               assignedShift: 1,
+              ...attendanceEmployeeScheduleProjection,
               status: 1,
               employmentState: 1,
             },
@@ -4797,6 +5300,14 @@ app.post('/api/modules/:moduleId', async (req, res) => {
       }
       incoming = { ...incoming, reason, remark: String(incoming?.remark || reason).trim() };
     }
+    if (moduleId === 'misconduct-records') {
+      const prepared = await prepareMisconductRecord(req.db, incoming, req.authUser);
+      if (prepared.error) {
+        res.status(400).json({ error: prepared.error });
+        return;
+      }
+      incoming = prepared.record;
+    }
     if (moduleId === 'employee-management') {
       const incomingId = String(incoming?.id || '').trim().toUpperCase();
       if (!incomingId) {
@@ -4868,7 +5379,9 @@ app.post('/api/modules/:moduleId', async (req, res) => {
           }
         );
         const updated = await collection.findOne({ _id: existingAttendance._id });
+        await recalculatePayrollForRecord(req.db, updated);
         invalidateTenantReadCaches(req.tenantId, moduleId);
+        invalidateTenantReadCaches(req.tenantId, 'payroll-management');
         res.json({ record: await hydrateModuleRecordMedia(moduleId, updated) });
         return;
       }
@@ -4892,8 +5405,8 @@ app.post('/api/modules/:moduleId', async (req, res) => {
     if (moduleId === 'employee-management' && inserted) {
       await syncEmployeeUser(req.db, inserted);
     }
-    if (moduleId === 'attendance-penalty-adjustments' && inserted) {
-      await applyPenaltyClearanceToOpenPayroll(req.db, inserted);
+    if (payrollAffectingModuleIds.has(moduleId) && inserted) {
+      await recalculatePayrollForRecord(req.db, inserted);
       invalidateTenantReadCaches(req.tenantId, 'payroll-management');
     }
     invalidateTenantReadCaches(req.tenantId, moduleId);
@@ -4917,7 +5430,23 @@ app.put('/api/modules/:moduleId/:recordId', async (req, res) => {
       return;
     }
     const { _id, ...requestBody } = req.body || {};
-    const mergedRequest = { ...existingRecord, ...requestBody };
+    let mergedRequest = { ...existingRecord, ...requestBody };
+    if (moduleId === 'attendance-penalty-adjustments') {
+      const reason = String(mergedRequest?.reason || mergedRequest?.remark || '').trim();
+      if (!reason) {
+        res.status(400).json({ error: 'Reason is required to clear a penalty.' });
+        return;
+      }
+      mergedRequest = { ...mergedRequest, reason };
+    }
+    if (moduleId === 'misconduct-records') {
+      const prepared = await prepareMisconductRecord(req.db, mergedRequest, req.authUser, existingRecord);
+      if (prepared.error) {
+        res.status(400).json({ error: prepared.error });
+        return;
+      }
+      mergedRequest = prepared.record;
+    }
     const normalized =
       moduleId === 'attendance-time'
         ? await enrichAttendanceRecord(req.db, mergedRequest, { tenantId: req.tenantId })
@@ -4941,6 +5470,18 @@ app.put('/api/modules/:moduleId/:recordId', async (req, res) => {
     const updated = await collection.findOne({ id: recordId });
     if (moduleId === 'employee-management') {
       await syncEmployeeUser(req.db, updated);
+      await recalculatePayrollForRecord(req.db, { employeeId: updated?.id, date: getTodayIsoDate() });
+      invalidateTenantReadCaches(req.tenantId, 'payroll-management');
+    }
+    if (payrollAffectingModuleIds.has(moduleId)) {
+      await recalculatePayrollForRecord(req.db, updated);
+      if (
+        String(existingRecord?.date || '') !== String(updated?.date || '') ||
+        String(existingRecord?.employeeId || '') !== String(updated?.employeeId || '')
+      ) {
+        await recalculatePayrollForRecord(req.db, existingRecord);
+      }
+      invalidateTenantReadCaches(req.tenantId, 'payroll-management');
     }
     invalidateTenantReadCaches(req.tenantId, moduleId);
     res.json({ record: await hydrateModuleRecordMedia(moduleId, updated) });
@@ -4958,7 +5499,7 @@ app.delete('/api/modules/:moduleId/:recordId', async (req, res) => {
       res.status(404).json({ error: 'Unknown module' });
       return;
     }
-    const existingRecord = await collection.findOne({ id: recordId }, { projection: { id: 1 } });
+    const existingRecord = await collection.findOne({ id: recordId }, { projection: { id: 1, employeeId: 1, date: 1 } });
     if (!existingRecord) {
       res.status(404).json({ error: 'Record not found' });
       return;
@@ -4966,6 +5507,10 @@ app.delete('/api/modules/:moduleId/:recordId', async (req, res) => {
     const result = await collection.deleteOne({ id: recordId });
     if (moduleId === 'employee-management' && result.deletedCount > 0) {
       await deleteEmployeeUserAccess(req.db, recordId);
+    }
+    if (payrollAffectingModuleIds.has(moduleId) && result.deletedCount > 0) {
+      await recalculatePayrollForRecord(req.db, existingRecord);
+      invalidateTenantReadCaches(req.tenantId, 'payroll-management');
     }
     invalidateTenantReadCaches(req.tenantId, moduleId);
     res.json({ ok: true });
@@ -5010,6 +5555,7 @@ async function start() {
         const results = await runPayrollAutoGenerateForAllTenants(masterDb, getTenantDatabase, {
           asOfDate: getTodayIsoDate(),
           force: false,
+          computeAttendanceSummary: computePayrollAttendanceSummary,
         });
         const createdTotal = results.reduce((total, row) => total + Number(row.created || 0), 0);
         if (createdTotal > 0) {

@@ -11,6 +11,10 @@ function toNumberValue(value) {
   return Number.isFinite(numeric) ? numeric : 0;
 }
 
+function roundMoney(value) {
+  return Math.round((toNumberValue(value) + Number.EPSILON) * 100) / 100;
+}
+
 function clampDay(value, fallback) {
   const day = Math.round(Number(value));
   if (!Number.isFinite(day)) {
@@ -113,126 +117,54 @@ function escapeRegex(value) {
   return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function payrollRowCoversDate(row, dateValue) {
-  const date = String(dateValue || '').slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    return false;
+const MONTH_NAMES = [
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+];
+
+function toMonthValue(value) {
+  const normalized = String(value || '').trim();
+  if (/^\d{4}-\d{2}/.test(normalized) && !/^\d{4}-[A-Za-z]/.test(normalized)) {
+    return normalized.slice(0, 7);
   }
+  const formatted = normalized.match(/^(\d{4})-([A-Za-z]+)$/) || null;
+  if (formatted) {
+    const monthIndex = MONTH_NAMES.indexOf(formatted[2].toLowerCase());
+    return monthIndex >= 0 ? `${formatted[1]}-${String(monthIndex + 1).padStart(2, '0')}` : '';
+  }
+  const legacy = normalized.match(/^([A-Za-z]+)\s+(\d{4})$/);
+  if (legacy) {
+    const monthIndex = MONTH_NAMES.indexOf(legacy[1].toLowerCase());
+    return monthIndex >= 0 ? `${legacy[2]}-${String(monthIndex + 1).padStart(2, '0')}` : '';
+  }
+  return '';
+}
+
+function resolvePayrollRowPeriod(row) {
   const start = String(row?.periodStart || '').slice(0, 10);
   const end = String(row?.periodEnd || '').slice(0, 10);
   if (/^\d{4}-\d{2}-\d{2}$/.test(start) && /^\d{4}-\d{2}-\d{2}$/.test(end)) {
-    return date >= start && date <= end;
+    return { periodStart: start, periodEnd: end };
   }
-  const month = String(row?.payrollMonth || row?.month || row?.period || '').slice(0, 7);
-  return /^\d{4}-\d{2}$/.test(month) && date.startsWith(month);
-}
-
-function penaltyFieldForType(penaltyType) {
-  const normalized = String(penaltyType || '').trim().toLowerCase();
-  if (normalized === 'no-clock-in') {
-    return 'noClockInPenalty';
-  }
-  if (normalized === 'no-clock-out') {
-    return 'noClockOutPenalty';
-  }
-  if (normalized === 'absent') {
-    return 'absentPenalty';
-  }
-  return 'lateDeduction';
-}
-
-function applyClearanceToPayrollRecord(row, adjustment) {
-  const clearedAmount = Math.max(0, toNumberValue(adjustment?.clearedAmount));
-  if (clearedAmount <= 0) {
+  const month = toMonthValue(row?.payrollMonth || row?.month || row?.period);
+  if (!month) {
     return null;
   }
-  const field = penaltyFieldForType(adjustment?.penaltyType);
-  const currentLate = Math.max(0, toNumberValue(row?.lateDeduction));
-  const currentNoClockIn = Math.max(0, toNumberValue(row?.noClockInPenalty));
-  const currentNoClockOut = Math.max(0, toNumberValue(row?.noClockOutPenalty));
-  const currentAbsent = Math.max(0, toNumberValue(row?.absentPenalty));
-  const storedAttendance = Math.max(0, toNumberValue(row?.totalAttendancePenalty));
-  const attendanceTotal = storedAttendance > 0
-    ? storedAttendance
-    : currentLate + currentNoClockIn + currentNoClockOut + currentAbsent;
-  const applied = Math.min(clearedAmount, attendanceTotal);
-  if (applied <= 0) {
-    return null;
-  }
-  let remaining = applied;
-  const nextLate = field === 'lateDeduction' ? Math.max(0, currentLate - remaining) : currentLate;
-  if (field === 'lateDeduction') {
-    remaining = Math.max(0, remaining - Math.min(remaining, currentLate));
-  }
-  const nextNoClockIn = field === 'noClockInPenalty' ? Math.max(0, currentNoClockIn - remaining) : currentNoClockIn;
-  if (field === 'noClockInPenalty') {
-    remaining = Math.max(0, remaining - Math.min(remaining, currentNoClockIn));
-  }
-  const nextNoClockOut = field === 'noClockOutPenalty' ? Math.max(0, currentNoClockOut - remaining) : currentNoClockOut;
-  if (field === 'noClockOutPenalty') {
-    remaining = Math.max(0, remaining - Math.min(remaining, currentNoClockOut));
-  }
-  const nextAbsent = field === 'absentPenalty' ? Math.max(0, currentAbsent - remaining) : currentAbsent;
-  if (field === 'absentPenalty') {
-    remaining = Math.max(0, remaining - Math.min(remaining, currentAbsent));
-  }
-  // Generated payroll currently stores the net attendance total on lateDeduction.
-  const fallbackLate = remaining > 0 ? Math.max(0, nextLate - remaining) : nextLate;
-  const nextAttendance = Math.max(0, attendanceTotal - applied);
-  const splitRemainder = nextNoClockIn + nextNoClockOut + nextAbsent;
-  const syncedLate = splitRemainder > 0 ? fallbackLate : nextAttendance;
-  const napsaDeduction = Math.max(0, toNumberValue(row?.napsaDeduction));
-  const nhimaDeduction = Math.max(0, toNumberValue(row?.nhimaDeduction));
-  const taxDeduction = Math.max(0, toNumberValue(row?.taxDeduction));
-  const otherDeduction = Math.max(0, toNumberValue(row?.otherDeduction));
-  const totalDeductions = napsaDeduction + nhimaDeduction + taxDeduction + otherDeduction + nextAttendance;
-  const totalEarnings = Math.max(
-    0,
-    toNumberValue(row?.totalEarnings || row?.grossPay || row?.basicPay)
-  );
+  const [year, monthNumber] = month.split('-').map(Number);
   return {
-    lateDeduction: syncedLate.toFixed(2),
-    noClockInPenalty: nextNoClockIn.toFixed(2),
-    noClockOutPenalty: nextNoClockOut.toFixed(2),
-    absentPenalty: nextAbsent.toFixed(2),
-    totalAttendancePenalty: nextAttendance.toFixed(2),
-    totalDeductions: totalDeductions.toFixed(2),
-    netPayable: Math.max(0, totalEarnings - totalDeductions).toFixed(2),
-    updatedAt: new Date().toISOString(),
+    periodStart: `${month}-01`,
+    periodEnd: isoDateFromParts(year, monthNumber - 1, 31),
   };
-}
-
-async function applyPenaltyClearanceToOpenPayroll(db, adjustment = {}) {
-  const employeeId = String(adjustment.employeeId || '').trim();
-  const employeeName = String(adjustment.employee || '').trim();
-  const date = String(adjustment.date || '').slice(0, 10);
-  if ((!employeeId && !employeeName) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    return { updated: 0 };
-  }
-  const matchOr = [];
-  if (employeeId) {
-    const employeeRegex = new RegExp(`^${escapeRegex(employeeId)}$`, 'i');
-    matchOr.push({ employeeId: employeeRegex });
-    matchOr.push({ employee: employeeRegex });
-  }
-  if (employeeName) {
-    const nameRegex = new RegExp(`^${escapeRegex(employeeName)}$`, 'i');
-    matchOr.push({ employee: nameRegex });
-  }
-  const payrollRows = await db.collection('payrollRecords').find({ $or: matchOr }).toArray();
-  let updated = 0;
-  for (const row of payrollRows) {
-    if (isLockedPayrollStatus(row.status) || !payrollRowCoversDate(row, date)) {
-      continue;
-    }
-    const nextValues = applyClearanceToPayrollRecord(row, adjustment);
-    if (!nextValues) {
-      continue;
-    }
-    await db.collection('payrollRecords').updateOne({ _id: row._id }, { $set: nextValues });
-    updated += 1;
-  }
-  return { updated };
 }
 
 function calcStatutory(mode, value, basicPay, grossPay) {
@@ -253,11 +185,93 @@ function isEmployeeActiveForPayroll(employee) {
   return !blocked.has(status) && !blocked.has(stage);
 }
 
+const emptyAttendanceSummary = () => ({
+  lateDeduction: 0,
+  lateMinutes: 0,
+  noClockInPenalty: 0,
+  noClockOutPenalty: 0,
+  absentPenalty: 0,
+  absentDays: 0,
+});
+
+async function computeMisconductSummary(db, { periodStart, periodEnd, employeeIds = null }) {
+  const query = {
+    date: { $gte: periodStart, $lte: periodEnd },
+    status: { $nin: ['Waived', 'waived', 'Cancelled', 'cancelled'] },
+  };
+  if (Array.isArray(employeeIds) && employeeIds.length > 0) {
+    query.employeeId = { $in: employeeIds.map((id) => new RegExp(`^${escapeRegex(id)}$`, 'i')) };
+  }
+  const rows = await db
+    .collection('misconductRecords')
+    .find(query, { projection: { employeeId: 1, employee: 1, ruleName: 1, amount: 1, date: 1 } })
+    .toArray();
+  const summary = new Map();
+  rows.forEach((row) => {
+    const key = String(row.employeeId || '').trim().toUpperCase();
+    const amount = Math.max(0, toNumberValue(row.amount));
+    if (!key || amount <= 0) {
+      return;
+    }
+    const current = summary.get(key) || { total: 0, lines: new Map() };
+    const label = String(row.ruleName || 'Misconduct').trim() || 'Misconduct';
+    const line = current.lines.get(label) || { label, count: 0, amount: 0 };
+    line.count += 1;
+    line.amount += amount;
+    current.lines.set(label, line);
+    current.total += amount;
+    summary.set(key, current);
+  });
+  return new Map(
+    [...summary.entries()].map(([key, value]) => [
+      key,
+      {
+        total: roundMoney(value.total),
+        breakdown: [...value.lines.values()].map((line) => ({
+          label: line.label,
+          count: line.count,
+          amount: roundMoney(line.amount),
+        })),
+      },
+    ])
+  );
+}
+
+function buildDeductionFields({ attendance, misconduct, napsaDeduction, nhimaDeduction, taxDeduction, otherDeduction, totalEarnings }) {
+  const late = roundMoney(attendance.lateDeduction);
+  const noClockIn = roundMoney(attendance.noClockInPenalty);
+  const noClockOut = roundMoney(attendance.noClockOutPenalty);
+  const absent = roundMoney(attendance.absentPenalty);
+  const totalAttendancePenalty = roundMoney(late + noClockIn + noClockOut + absent);
+  const misconductDeduction = roundMoney(misconduct?.total);
+  const totalDeductions = roundMoney(
+    toNumberValue(napsaDeduction) +
+      toNumberValue(nhimaDeduction) +
+      toNumberValue(taxDeduction) +
+      toNumberValue(otherDeduction) +
+      totalAttendancePenalty +
+      misconductDeduction
+  );
+  return {
+    lateMinutes: String(Math.max(0, Math.round(toNumberValue(attendance.lateMinutes)))),
+    lateDeduction: late.toFixed(2),
+    noClockInPenalty: noClockIn.toFixed(2),
+    noClockOutPenalty: noClockOut.toFixed(2),
+    absentPenalty: absent.toFixed(2),
+    absentDays: String(Math.max(0, toNumberValue(attendance.absentDays))),
+    totalAttendancePenalty: totalAttendancePenalty.toFixed(2),
+    misconductDeduction: misconductDeduction.toFixed(2),
+    misconductBreakdown: Array.isArray(misconduct?.breakdown) ? misconduct.breakdown : [],
+    totalDeductions: totalDeductions.toFixed(2),
+    netPayable: Math.max(0, roundMoney(toNumberValue(totalEarnings) - totalDeductions)).toFixed(2),
+  };
+}
+
 function buildPayrollRecordForEmployee({
   employee,
   period,
-  lateDeduction,
-  lateMinutes,
+  attendance,
+  misconduct,
   workingDays,
   statutoryRules,
   nowIso,
@@ -277,11 +291,8 @@ function buildPayrollRecordForEmployee({
     grossPay >= taxMinAmount
       ? calcStatutory(statutoryRules?.taxMode || 'percent-basic', statutoryRules?.taxValue, basicPay, grossPay)
       : 0;
-  const totalAttendancePenalty = Math.max(0, lateDeduction);
   const resolvedOtherDeduction = Math.max(0, toNumberValue(otherDeduction));
-  const totalDeductions = napsaDeduction + nhimaDeduction + taxDeduction + resolvedOtherDeduction + totalAttendancePenalty;
   const totalEarnings = grossPay;
-  const netPayable = Math.max(0, totalEarnings - totalDeductions);
   const recordId =
     String(existing?.id || '').trim() ||
     `PAY-AUTO-${String(employee.id || 'EMP').replace(/[^A-Za-z0-9]/g, '')}-${period.periodKey}`;
@@ -312,12 +323,6 @@ function buildPayrollRecordForEmployee({
     housingAllowance: housingAllowance.toFixed(2),
     foodAllowance: foodAllowance.toFixed(2),
     workingDays: String(workingDays || 26),
-    lateMinutes: String(Math.max(0, lateMinutes)),
-    lateDeduction: totalAttendancePenalty.toFixed(2),
-    noClockInPenalty: '0.00',
-    noClockOutPenalty: '0.00',
-    absentPenalty: '0.00',
-    totalAttendancePenalty: totalAttendancePenalty.toFixed(2),
     napsaDeduction: napsaDeduction.toFixed(2),
     nhimaDeduction: nhimaDeduction.toFixed(2),
     taxDeduction: taxDeduction.toFixed(2),
@@ -325,8 +330,15 @@ function buildPayrollRecordForEmployee({
     overtimeEarnings: '0.00',
     grossPay: grossPay.toFixed(2),
     totalEarnings: totalEarnings.toFixed(2),
-    totalDeductions: totalDeductions.toFixed(2),
-    netPayable: netPayable.toFixed(2),
+    ...buildDeductionFields({
+      attendance,
+      misconduct,
+      napsaDeduction,
+      nhimaDeduction,
+      taxDeduction,
+      otherDeduction: resolvedOtherDeduction,
+      totalEarnings,
+    }),
     status: String(existing?.status || 'Draft').trim() || 'Draft',
     autoGenerated: true,
     source: existing?.source || 'auto-generate',
@@ -335,11 +347,45 @@ function buildPayrollRecordForEmployee({
   };
 }
 
+async function legacyAttendanceSummary(db, { periodStart, periodEnd }) {
+  const [attendanceRows, adjustmentRows] = await Promise.all([
+    db.collection('attendanceTime').find(
+      { date: { $gte: periodStart, $lte: periodEnd } },
+      { projection: { employeeId: 1, employee: 1, deductionAmount: 1, lateMinutes: 1 } }
+    ).toArray(),
+    db.collection('attendancePenaltyAdjustments').find(
+      { date: { $gte: periodStart, $lte: periodEnd } },
+      { projection: { employeeId: 1, employee: 1, clearedAmount: 1 } }
+    ).toArray(),
+  ]);
+  const summary = new Map();
+  attendanceRows.forEach((row) => {
+    const key = String(row.employeeId || '').trim().toUpperCase();
+    if (!key) {
+      return;
+    }
+    const current = summary.get(key) || emptyAttendanceSummary();
+    current.lateDeduction += Math.max(0, toNumberValue(row.deductionAmount));
+    current.lateMinutes += Math.max(0, toNumberValue(row.lateMinutes));
+    summary.set(key, current);
+  });
+  adjustmentRows.forEach((row) => {
+    const key = String(row.employeeId || '').trim().toUpperCase();
+    const current = summary.get(key);
+    if (current) {
+      current.lateDeduction = Math.max(0, current.lateDeduction - Math.max(0, toNumberValue(row.clearedAmount)));
+    }
+  });
+  return summary;
+}
+
 async function generatePayrollForTenantDb(db, options = {}) {
   const asOfDate = String(options.asOfDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const payrollMonthInput = String(options.payrollMonth || '').trim();
   const force = Boolean(options.force);
   const updateExisting = options.updateExisting !== false;
+  const computeAttendanceSummary =
+    typeof options.computeAttendanceSummary === 'function' ? options.computeAttendanceSummary : legacyAttendanceSummary;
   const attendanceSettingsRecord = await db.collection('appSettings').findOne({ _id: 'attendance-rules' });
   const generalSettingsRecord = await db.collection('appSettings').findOne({ _id: 'general-settings' });
   const attendanceSettings = attendanceSettingsRecord?.value || {};
@@ -379,36 +425,14 @@ async function generatePayrollForTenantDb(db, options = {}) {
 
   const employees = await db.collection('employees').find({}).toArray();
   const activeEmployees = employees.filter(isEmployeeActiveForPayroll);
-  const [attendanceRows, adjustmentRows] = await Promise.all([
-    db.collection('attendanceTime').find(
-      { date: { $gte: period.periodStart, $lte: period.periodEnd } },
-      { projection: { employeeId: 1, employee: 1, deductionAmount: 1, lateMinutes: 1 } }
-    ).toArray(),
-    db.collection('attendancePenaltyAdjustments').find(
-      { date: { $gte: period.periodStart, $lte: period.periodEnd } },
-      { projection: { employeeId: 1, employee: 1, clearedAmount: 1, penaltyType: 1 } }
-    ).toArray(),
+  const [attendanceSummary, misconductSummary] = await Promise.all([
+    computeAttendanceSummary(db, {
+      periodStart: period.periodStart,
+      periodEnd: period.periodEnd,
+      employees: activeEmployees,
+    }),
+    computeMisconductSummary(db, { periodStart: period.periodStart, periodEnd: period.periodEnd }),
   ]);
-
-  const deductionByEmployee = new Map();
-  attendanceRows.forEach((row) => {
-    const key = String(row.employeeId || '').trim() || String(row.employee || '').trim();
-    if (!key) {
-      return;
-    }
-    const current = deductionByEmployee.get(key) || { deductionAmount: 0, lateMinutes: 0 };
-    current.deductionAmount += Math.max(0, toNumberValue(row.deductionAmount));
-    current.lateMinutes += Math.max(0, toNumberValue(row.lateMinutes));
-    deductionByEmployee.set(key, current);
-  });
-  const clearanceByEmployee = new Map();
-  adjustmentRows.forEach((row) => {
-    const key = String(row.employeeId || '').trim() || String(row.employee || '').trim();
-    if (!key) {
-      return;
-    }
-    clearanceByEmployee.set(key, (clearanceByEmployee.get(key) || 0) + Math.max(0, toNumberValue(row.clearedAmount)));
-  });
 
   const workingDays = Math.max(1, Number(attendanceSettings.payrollWorkingDays) || 26);
   const statutoryRules = generalSettings.statutoryRules || {};
@@ -439,20 +463,12 @@ async function generatePayrollForTenantDb(db, options = {}) {
       continue;
     }
 
-    const totals =
-      deductionByEmployee.get(employeeId) ||
-      deductionByEmployee.get(String(employee.fullName || '').trim()) ||
-      { deductionAmount: 0, lateMinutes: 0 };
-    const clearedAmount =
-      clearanceByEmployee.get(employeeId) ||
-      clearanceByEmployee.get(String(employee.fullName || '').trim()) ||
-      0;
-
+    const summaryKey = employeeId.toUpperCase();
     const record = buildPayrollRecordForEmployee({
       employee,
       period,
-      lateDeduction: Math.max(0, totals.deductionAmount - clearedAmount),
-      lateMinutes: totals.lateMinutes,
+      attendance: attendanceSummary.get(summaryKey) || emptyAttendanceSummary(),
+      misconduct: misconductSummary.get(summaryKey) || null,
       workingDays,
       statutoryRules,
       nowIso,
@@ -494,6 +510,57 @@ async function generatePayrollForTenantDb(db, options = {}) {
   return { skipped: false, created, updated, skippedExisting, period };
 }
 
+/**
+ * Re-apply attendance penalties, penalty clearances and misconduct to every open
+ * (not paid/posted) payroll row of one employee whose period covers `date`.
+ * Earnings and statutory amounts on the row are kept as they are.
+ */
+async function recalculateOpenPayrollForEmployee(db, { employeeId, date, computeAttendanceSummary } = {}) {
+  const normalizedEmployeeId = String(employeeId || '').trim();
+  const normalizedDate = String(date || '').slice(0, 10);
+  if (!normalizedEmployeeId || !/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
+    return { updated: 0 };
+  }
+  const employeeRegex = new RegExp(`^${escapeRegex(normalizedEmployeeId)}$`, 'i');
+  const [payrollRows, employee] = await Promise.all([
+    db.collection('payrollRecords').find({ employeeId: employeeRegex }).toArray(),
+    db.collection('employees').findOne({ $or: [{ id: employeeRegex }, { employeeId: employeeRegex }] }),
+  ]);
+  const summaryFn =
+    typeof computeAttendanceSummary === 'function' ? computeAttendanceSummary : legacyAttendanceSummary;
+  let updated = 0;
+  for (const row of payrollRows) {
+    if (isLockedPayrollStatus(row.status)) {
+      continue;
+    }
+    const period = resolvePayrollRowPeriod(row);
+    if (!period || normalizedDate < period.periodStart || normalizedDate > period.periodEnd) {
+      continue;
+    }
+    const summaryKey = String(employee?.id || normalizedEmployeeId).toUpperCase();
+    const [attendanceSummary, misconductSummary] = await Promise.all([
+      summaryFn(db, { ...period, employees: employee ? [employee] : [] }),
+      computeMisconductSummary(db, { ...period, employeeIds: [normalizedEmployeeId] }),
+    ]);
+    const totalEarnings = toNumberValue(row.totalEarnings || row.grossPay || row.basicPay);
+    const fields = buildDeductionFields({
+      attendance: attendanceSummary.get(summaryKey) || emptyAttendanceSummary(),
+      misconduct: misconductSummary.get(summaryKey) || null,
+      napsaDeduction: row.napsaDeduction,
+      nhimaDeduction: row.nhimaDeduction,
+      taxDeduction: row.taxDeduction,
+      otherDeduction: row.otherDeduction,
+      totalEarnings,
+    });
+    await db.collection('payrollRecords').updateOne(
+      { _id: row._id },
+      { $set: { ...fields, updatedAt: new Date().toISOString() } }
+    );
+    updated += 1;
+  }
+  return { updated };
+}
+
 async function runPayrollAutoGenerateForAllTenants(masterDb, getTenantDatabase, options = {}) {
   const tenants = await masterDb.collection('tenants').find({ status: 'active' }).toArray();
   const tenantIds = ['master', ...tenants.map((tenant) => String(tenant.tenantId || '').trim()).filter(Boolean)];
@@ -523,8 +590,10 @@ module.exports = {
   normalizePayrollAutoGenerate,
   resolvePeriodEndingOn,
   resolvePeriodForMonth,
+  resolvePayrollRowPeriod,
   generatePayrollForTenantDb,
+  recalculateOpenPayrollForEmployee,
   runPayrollAutoGenerateForAllTenants,
-  applyPenaltyClearanceToOpenPayroll,
   isLockedPayrollStatus,
+  buildDeductionFields,
 };
