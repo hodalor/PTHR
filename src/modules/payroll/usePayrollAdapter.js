@@ -7,6 +7,7 @@ import { parsePayrollCsvRows, downloadPayrollTemplate } from './payrollImport';
 import { printPayslipDocument } from './printPayslip';
 import { computePayrollPreviewValues, formatPayrollPeriodLabel, toPayrollMonthInputValue } from './payrollUtils';
 import { usePayrollForm } from './usePayrollForm';
+import MisconductPanel from '../misconduct/MisconductPanel';
 import { toApiUrl } from '../../config/api';
 
 const payrollDetailSections = [
@@ -56,6 +57,7 @@ const payrollDetailSections = [
       'noClockInPenalty',
       'noClockOutPenalty',
       'absentPenalty',
+      'misconductDeduction',
       'totalDeductions',
     ],
   },
@@ -87,6 +89,7 @@ export const usePayrollAdapter = ({
   jsonAuthHeaders,
 }) => {
   const active = activeModuleId === 'payroll-management';
+  const canManageMisconduct = String(currentUser?.role || '').trim().toLowerCase() !== 'employee';
   const payrollUploadInputRef = useRef(null);
   const payslipDocumentRef = useRef(null);
   const currentMonthValue = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
@@ -159,6 +162,23 @@ export const usePayrollAdapter = ({
       .slice(0, 5);
   }, [active, isLoanCountableRecord, modalState.rowId, moduleRowsState]);
 
+  const refreshPayrollRows = async () => {
+    const listResponse = await fetch(toApiUrl('http://localhost:8000/api/modules/payroll-management'), {
+      headers: jsonAuthHeaders || {},
+    });
+    if (!listResponse.ok) {
+      return;
+    }
+    const listData = await listResponse.json().catch(() => null);
+    const records = Array.isArray(listData?.records) ? listData.records : Array.isArray(listData) ? listData : null;
+    if (records) {
+      setModuleRowsState((prev) => ({
+        ...prev,
+        'payroll-management': records,
+      }));
+    }
+  };
+
   const handleGeneratePayroll = async () => {
     const monthValue = String(payrollGenerateMonth || '').trim();
     if (!/^\d{4}-\d{2}$/.test(monthValue)) {
@@ -196,19 +216,7 @@ export const usePayrollAdapter = ({
       const message = `Payroll ${periodLabel}: created ${created}, updated ${updated}, skipped locked ${skippedLocked}.`;
       setPayrollGenerateMessage(message);
       showToast(message, 'success');
-      const listResponse = await fetch(toApiUrl('http://localhost:8000/api/modules/payroll-management'), {
-        headers: jsonAuthHeaders || {},
-      });
-      if (listResponse.ok) {
-        const listData = await listResponse.json().catch(() => null);
-        const records = Array.isArray(listData?.records) ? listData.records : Array.isArray(listData) ? listData : null;
-        if (records) {
-          setModuleRowsState((prev) => ({
-            ...prev,
-            'payroll-management': records,
-          }));
-        }
-      }
+      await refreshPayrollRows();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unable to generate payroll';
       setPayrollGenerateMessage(message);
@@ -359,6 +367,20 @@ export const usePayrollAdapter = ({
       payrollGenerating={payrollGenerating}
       payrollGenerateMessage={payrollGenerateMessage}
       handleGeneratePayroll={handleGeneratePayroll}
+      misconductPanel={
+        canManageMisconduct ? (
+          <MisconductPanel
+            employees={employeeBaseRows}
+            rules={appSettings?.misconductRules}
+            currency={String(appSettings?.defaultCurrency || 'GHS')}
+            payrollWorkingDays={appSettings?.payrollWorkingDays}
+            monthValue={payrollGenerateMonth}
+            jsonAuthHeaders={jsonAuthHeaders}
+            showToast={showToast}
+            onPayrollChanged={refreshPayrollRows}
+          />
+        ) : null
+      }
     />
   );
 
@@ -417,6 +439,11 @@ export const usePayrollAdapter = ({
       companyPhone: String(idCardDesign.companyPhone || '').trim(),
       companyEmail: String(idCardDesign.companyEmail || '').trim(),
       companyWebsite: String(idCardDesign.companyWebsite || '').trim(),
+      companyTagline: String(idCardDesign.companyTagline || '').trim(),
+      companyRegistrationNumber: String(idCardDesign.companyRegistrationNumber || '').trim(),
+      payslipFooterNote: String(idCardDesign.payslipFooterNote || '').trim(),
+      payslipSignatoryName: String(idCardDesign.payslipSignatoryName || '').trim(),
+      payslipSignatoryTitle: String(idCardDesign.payslipSignatoryTitle || '').trim(),
       defaultCurrency: String(appSettings?.defaultCurrency || 'GHS'),
     };
     const payroll = {
@@ -425,7 +452,11 @@ export const usePayrollAdapter = ({
       status: String(payrollRow.status || 'Processing').trim(),
       period: String(payrollRow.month || '').trim(),
       workingDays: Number(payrollRow.workingDays) || '—',
-      paymentMethod: payrollRow.bankAccountNumber || payrollRow.mobileMoneyNumber ? 'Bank / Mobile Money Transfer' : 'Bank Transfer',
+      paymentMethod: payrollRow.bankAccountNumber
+        ? 'Bank Transfer'
+        : payrollRow.mobileMoneyNumber
+          ? 'Mobile Money'
+          : 'Bank Transfer',
     };
     const allPayrollRows = Array.isArray(moduleRowsState?.['payroll-management']) ? moduleRowsState['payroll-management'] : [];
     const handleOpenPrintPayslip = async () => {

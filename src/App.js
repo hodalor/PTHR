@@ -20,6 +20,7 @@ import { filterEmployeesBySearch, findExactEmployeeBySearch, resolveEmployeeKey 
 import SidebarNav from './app/SidebarNav';
 import LeaveApprovalPanel from './modules/leave/LeaveApprovalPanel';
 import LoanApprovalPanel from './modules/loan/LoanApprovalPanel';
+import MisconductRulesEditor from './modules/misconduct/MisconductRulesEditor';
 import { toNumberValue } from './utils/number';
 import { useModuleAdapter } from './modules/adapters/useModuleAdapter';
 import { getModuleEnhancers } from './modules/adapters/moduleEnhancers';
@@ -423,6 +424,7 @@ const defaultIdentifierPresets = [
 const GENERAL_SETTINGS_TABS = new Set([
   'general',
   'payroll',
+  'misconduct',
   'fingerprint',
   'labels',
   'currency',
@@ -841,6 +843,8 @@ function App({ initialModuleId }) {
     attendanceNoClockInPenaltyPercent: 50,
     attendanceNoClockOutPenaltyPercent: 50,
     attendanceAbsentPenaltyPercent: 100,
+    attendanceAbsentWhenNoRecord: true,
+    attendanceClockInAfterCloseIsAbsent: true,
     attendanceHolidayDates: [],
     statutoryRules: {
       napsaMode: 'percent-basic',
@@ -868,7 +872,13 @@ function App({ initialModuleId }) {
       companyPhone: '',
       companyEmail: '',
       companyWebsite: '',
+      companyTagline: '',
+      companyRegistrationNumber: '',
+      payslipFooterNote: '',
+      payslipSignatoryName: '',
+      payslipSignatoryTitle: '',
     },
+    misconductRules: [],
     fingerprintIntegration: {
       mode: 'simulation',
       gatewayUrl: '',
@@ -1266,6 +1276,7 @@ function App({ initialModuleId }) {
         ...(next.fingerprintIntegration || {}),
       },
       departments: Array.isArray(next.departments) ? next.departments : [],
+      misconductRules: Array.isArray(next.misconductRules) ? next.misconductRules : [],
     };
   }, []);
 
@@ -2221,6 +2232,8 @@ function App({ initialModuleId }) {
             0,
             Number(data?.attendanceAbsentPenaltyPercent) || prev.attendanceAbsentPenaltyPercent || 100
           ),
+          attendanceAbsentWhenNoRecord: data?.attendanceAbsentWhenNoRecord !== false,
+          attendanceClockInAfterCloseIsAbsent: data?.attendanceClockInAfterCloseIsAbsent !== false,
           attendanceHolidayDates: parseHolidayDateList(
             data?.attendanceHolidayDates ?? prev.attendanceHolidayDates ?? []
           ),
@@ -2256,6 +2269,8 @@ function App({ initialModuleId }) {
       attendanceNoClockInPenaltyPercent: source.attendanceNoClockInPenaltyPercent,
       attendanceNoClockOutPenaltyPercent: source.attendanceNoClockOutPenaltyPercent,
       attendanceAbsentPenaltyPercent: source.attendanceAbsentPenaltyPercent,
+      attendanceAbsentWhenNoRecord: source.attendanceAbsentWhenNoRecord !== false,
+      attendanceClockInAfterCloseIsAbsent: source.attendanceClockInAfterCloseIsAbsent !== false,
       attendanceHolidayDates: parseHolidayDateList(source.attendanceHolidayDates),
       shifts: Array.isArray(source.shifts) ? source.shifts : [],
     };
@@ -2981,6 +2996,21 @@ function App({ initialModuleId }) {
                 'idBack',
                 'otherDocuments',
                 'otherDocumentsNote',
+              ],
+            },
+            {
+              id: 'personal-schedule',
+              title: 'Personal Schedule & Accommodation',
+              fields: [
+                'scheduleCustomEnabled',
+                'scheduleWorkDays',
+                'scheduleReportTime',
+                'scheduleShiftEnd',
+                'scheduleExtraGraceInMinutes',
+                'scheduleExtraGraceOutMinutes',
+                'scheduleValidFrom',
+                'scheduleValidTo',
+                'scheduleAccommodationReason',
               ],
             },
           ]
@@ -8053,6 +8083,7 @@ function App({ initialModuleId }) {
                   { id: 'tracking', label: 'Presence Tracking' },
                   { id: 'mobile', label: 'Mobile App' },
                   { id: 'payroll', label: 'Payroll & Loans' },
+                  { id: 'misconduct', label: 'Misconduct Deductions' },
                   { id: 'fingerprint', label: 'Fingerprint' },
                   { id: 'labels', label: 'Employee Labels' },
                   { id: 'currency', label: 'Currency' },
@@ -8227,7 +8258,83 @@ function App({ initialModuleId }) {
                         }
                       />
                     </label>
+                    {[
+                      { key: 'companyTagline', label: 'Letterhead Tagline / Slogan' },
+                      { key: 'companyRegistrationNumber', label: 'Company Registration No.' },
+                      { key: 'payslipSignatoryName', label: 'Payslip Signatory Name' },
+                      { key: 'payslipSignatoryTitle', label: 'Payslip Signatory Title', placeholder: 'HR Manager' },
+                    ].map((item) => (
+                      <label key={item.key}>
+                        <span>{item.label}</span>
+                        <input
+                          value={appSettings.idCardDesign[item.key] || ''}
+                          placeholder={item.placeholder || ''}
+                          onChange={(event) =>
+                            setAppSettings((prev) => ({
+                              ...prev,
+                              idCardDesign: {
+                                ...prev.idCardDesign,
+                                [item.key]: event.target.value,
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+                    ))}
+                    <label>
+                      <span>Payslip Footer Note</span>
+                      <textarea
+                        rows="2"
+                        value={appSettings.idCardDesign.payslipFooterNote || ''}
+                        placeholder="This is a computer-generated payslip..."
+                        onChange={(event) =>
+                          setAppSettings((prev) => ({
+                            ...prev,
+                            idCardDesign: {
+                              ...prev.idCardDesign,
+                              payslipFooterNote: event.target.value,
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      <span>Letterhead Logo (used on payslips and ID cards)</span>
+                      <input type="file" accept="image/*" onChange={handleIdCardLogoUpload} />
+                    </label>
+                    {appSettings.idCardDesign.logoUrl ? (
+                      <div className="id-logo-preview-wrap">
+                        <img src={appSettings.idCardDesign.logoUrl} alt="Company logo" className="id-logo-preview" />
+                        <button
+                          type="button"
+                          className="mini-btn danger"
+                          onClick={() =>
+                            setAppSettings((prev) => ({
+                              ...prev,
+                              idCardDesign: {
+                                ...prev.idCardDesign,
+                                logoUrl: '',
+                              },
+                            }))
+                          }
+                        >
+                          Remove logo
+                        </button>
+                      </div>
+                    ) : null}
                   </>
+                ) : null}
+                {settingsTab === 'misconduct' ? (
+                  <MisconductRulesEditor
+                    rules={appSettings.misconductRules}
+                    currency={appSettings.defaultCurrency}
+                    onChange={(nextRules) =>
+                      setAppSettings((prev) => ({
+                        ...prev,
+                        misconductRules: nextRules,
+                      }))
+                    }
+                  />
                 ) : null}
                 {settingsTab === 'attendance' ? (
                   <>
@@ -8705,6 +8812,52 @@ function App({ initialModuleId }) {
                         onBlur={saveCurrentAttendanceSettings}
                       />
                     </label>
+                    <label>
+                      <span>On Duty But Never Clocked In</span>
+                      <select
+                        className="filter-select"
+                        disabled={attendanceSettingsLoading || attendanceSettingsSaving}
+                        value={appSettings.attendanceAbsentWhenNoRecord === false ? 'no' : 'yes'}
+                        onChange={(event) => {
+                          const enabled = event.target.value === 'yes';
+                          setAppSettings((prev) => {
+                            const next = { ...prev, attendanceAbsentWhenNoRecord: enabled };
+                            attendanceSettingsDraftRef.current = next;
+                            void saveAttendanceSettings(next);
+                            return next;
+                          });
+                        }}
+                      >
+                        <option value="yes">Deduct as absent (full day)</option>
+                        <option value="no">Ignore days with no record</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>Clock In After Closing Time</span>
+                      <select
+                        className="filter-select"
+                        disabled={attendanceSettingsLoading || attendanceSettingsSaving}
+                        value={appSettings.attendanceClockInAfterCloseIsAbsent === false ? 'no' : 'yes'}
+                        onChange={(event) => {
+                          const enabled = event.target.value === 'yes';
+                          setAppSettings((prev) => {
+                            const next = { ...prev, attendanceClockInAfterCloseIsAbsent: enabled };
+                            attendanceSettingsDraftRef.current = next;
+                            void saveAttendanceSettings(next);
+                            return next;
+                          });
+                        }}
+                      >
+                        <option value="yes">Treat as absent (full day)</option>
+                        <option value="no">Treat as lateness</option>
+                      </select>
+                    </label>
+                    <p className="settings-help-text">
+                      Lateness is charged per minute from each employee&apos;s salary: basic pay ÷ working days gives the
+                      daily wage, divided by the shift&apos;s minutes. A late deduction never exceeds one day&apos;s wage.
+                      Employees with a personal schedule (Employee → Personal Schedule &amp; Accommodation) are measured
+                      against their own days, times and allowed minutes.
+                    </p>
                     <label>
                       <span>Deduction Mode</span>
                       <select

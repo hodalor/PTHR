@@ -1,4 +1,5 @@
 import { buildDeductionsBreakdown, buildEarningsBreakdown } from './PayslipDocument';
+import { computeMisconductAmount } from '../misconduct/misconductUtils';
 
 describe('payslip deduction breakdown', () => {
   test('lists pension, health, tax, other and attendance lines and totals them', () => {
@@ -35,6 +36,41 @@ describe('payslip deduction breakdown', () => {
 
     expect(rows.find((row) => row.key === 'otherDeduction').value).toBe(10);
     expect(total).toBe(10);
+  });
+});
+
+describe('payslip misconduct lines', () => {
+  test('lists each misconduct type and includes it in the total', () => {
+    const { rows, total } = buildDeductionsBreakdown({
+      napsaDeduction: '10',
+      misconductDeduction: '75',
+      misconductBreakdown: [
+        { label: 'Insubordination', count: 1, amount: 50 },
+        { label: 'Lateness to meeting', count: 2, amount: 25 },
+      ],
+      totalDeductions: '85',
+    });
+
+    expect(rows.find((row) => row.label === 'Insubordination').value).toBe(50);
+    expect(rows.find((row) => row.label === 'Lateness to meeting (×2)').value).toBe(25);
+    expect(rows.find((row) => row.key === 'otherDeduction').value).toBe(0);
+    expect(total).toBe(85);
+  });
+
+  test('falls back to one misconduct line without a breakdown', () => {
+    const { rows } = buildDeductionsBreakdown({ misconductDeduction: '40', totalDeductions: '40' });
+
+    expect(rows.find((row) => row.key === 'misconductDeduction').value).toBe(40);
+  });
+});
+
+describe('misconduct amounts', () => {
+  test('supports fixed, daily-wage and basic-pay percentages', () => {
+    const employee = { basicPay: '2600', workingDays: '26' };
+
+    expect(computeMisconductAmount({ amountType: 'fixed', amount: 30 }, employee)).toBe(30);
+    expect(computeMisconductAmount({ amountType: 'percent-daily', amount: 50 }, employee)).toBe(50);
+    expect(computeMisconductAmount({ amountType: 'percent-basic', amount: 10 }, employee)).toBe(260);
   });
 });
 

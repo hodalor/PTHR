@@ -348,7 +348,13 @@ export const enhancePayrollRows = ({
     const nhimaDeduction = toNumberValue(payrollRow.nhimaDeduction);
     const taxDeduction = toNumberValue(payrollRow.taxDeduction);
     const otherDeduction = toNumberValue(payrollRow.otherDeduction);
-    const totalDeductions = napsaDeduction + nhimaDeduction + taxDeduction + otherDeduction + totalAttendancePenalty;
+    const misconductDeduction = Math.max(0, toNumberValue(payrollRow.misconductDeduction));
+    const totalDeductions =
+      napsaDeduction + nhimaDeduction + taxDeduction + otherDeduction + totalAttendancePenalty + misconductDeduction;
+    const displayLateMinutes =
+      hasStoredAttendanceSnapshot && payrollRow.lateMinutes !== undefined && String(payrollRow.lateMinutes).trim() !== ''
+        ? toNumberValue(payrollRow.lateMinutes)
+        : lateMinutes;
     const overtimeMinutes = overtimeMinutesByEmployee[key] || 0;
     const overtimeEarnings = overtimeAmountByEmployee[key] || 0;
     const storedEarnings = toNumberValue(payrollRow.totalEarnings || payrollRow.grossPay);
@@ -362,7 +368,7 @@ export const enhancePayrollRows = ({
       loanSummary.activeCount > 0 ? `${loanSummary.activeCount} loan(s) • bal ${loanSummary.totalBalance.toFixed(2)}` : '';
     return {
       ...payrollRow,
-      lateMinutes: String(lateMinutes),
+      lateMinutes: String(displayLateMinutes),
       deductionRatePerMinute: minuteRate.toFixed(3),
       lateDeduction: netLateDeduction.toFixed(2),
       noClockInPenalty: netNoClockInPenalty.toFixed(2),
@@ -373,6 +379,7 @@ export const enhancePayrollRows = ({
       nhimaDeduction: nhimaDeduction.toFixed(2),
       taxDeduction: taxDeduction.toFixed(2),
       otherDeduction: otherDeduction.toFixed(2),
+      misconductDeduction: misconductDeduction.toFixed(2),
       totalDeductions: totalDeductions.toFixed(2),
       netPayable: Math.max(0, totalEarnings - totalDeductions).toFixed(2),
       overtimeMinutes: String(overtimeMinutes),

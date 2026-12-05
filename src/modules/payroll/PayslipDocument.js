@@ -3,7 +3,7 @@ import React, { useMemo } from 'react';
 const DEFAULT_CURRENCY_CODE = 'GHS';
 
 const EARNING_LINES = [
-  { key: 'basicPay', label: 'Basic Pay' },
+  { key: 'basicPay', label: 'Basic Pay', always: true },
   { key: 'monthlyBonuses', label: 'Bonus / Commission' },
   { key: 'transportAllowance', label: 'Transport Allowance' },
   { key: 'housingAllowance', label: 'Housing Allowance' },
@@ -12,14 +12,14 @@ const EARNING_LINES = [
 ];
 
 const DEDUCTION_LINES = [
-  { key: 'napsaDeduction', label: 'Pension Scheme' },
-  { key: 'nhimaDeduction', label: 'Health Insurance' },
-  { key: 'taxDeduction', label: 'PAYE / Income Tax' },
+  { key: 'napsaDeduction', label: 'Pension Scheme', always: true },
+  { key: 'nhimaDeduction', label: 'Health Insurance', always: true },
+  { key: 'taxDeduction', label: 'PAYE / Income Tax', always: true },
   { key: 'otherDeduction', label: 'Other Deductions / Loans' },
   { key: 'lateDeduction', label: 'Late Deduction' },
   { key: 'noClockInPenalty', label: 'No Clock-In Penalty' },
   { key: 'noClockOutPenalty', label: 'No Clock-Out Penalty' },
-  { key: 'absentPenalty', label: 'Absent Penalty' },
+  { key: 'absentPenalty', label: 'Absent Days' },
 ];
 
 const money = (value) => {
@@ -46,6 +46,21 @@ export const formatCurrency = (value, currency = DEFAULT_CURRENCY_CODE) => {
   }
 };
 
+const parseMisconductBreakdown = (value) => {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+  return [];
+};
+
 export const buildEarningsBreakdown = (payrollRow) => {
   const rows = EARNING_LINES.map((line) => {
     const extra =
@@ -56,6 +71,7 @@ export const buildEarningsBreakdown = (payrollRow) => {
       key: line.key,
       label: `${line.label}${extra}`,
       value: roundMoney(payrollRow?.[line.key]),
+      always: Boolean(line.always),
     };
   });
   const total = roundMoney(rows.reduce((sum, row) => sum + row.value, 0));
@@ -67,11 +83,21 @@ export const buildEarningsBreakdown = (payrollRow) => {
 };
 
 export const buildDeductionsBreakdown = (payrollRow) => {
-  const rows = DEDUCTION_LINES.map((line) => ({
-    key: line.key,
-    label: line.label,
-    value: roundMoney(payrollRow?.[line.key]),
-  }));
+  const rows = DEDUCTION_LINES.map((line) => {
+    let label = line.label;
+    if (line.key === 'lateDeduction' && money(payrollRow?.lateMinutes) > 0) {
+      label = `${label} (${Math.round(money(payrollRow.lateMinutes))} min)`;
+    }
+    if (line.key === 'absentPenalty' && money(payrollRow?.absentDays) > 0) {
+      label = `${label} (${Math.round(money(payrollRow.absentDays))})`;
+    }
+    return {
+      key: line.key,
+      label,
+      value: roundMoney(payrollRow?.[line.key]),
+      always: Boolean(line.always),
+    };
+  });
   const attendanceParts =
     money(payrollRow?.lateDeduction) +
     money(payrollRow?.noClockInPenalty) +
@@ -85,16 +111,26 @@ export const buildDeductionsBreakdown = (payrollRow) => {
       value: roundMoney(attendanceTotal - attendanceParts),
     });
   }
+  const misconductLines = parseMisconductBreakdown(payrollRow?.misconductBreakdown);
+  const misconductTotal = roundMoney(payrollRow?.misconductDeduction);
+  if (misconductLines.length > 0) {
+    misconductLines.forEach((line) => {
+      const label = String(line?.label || line?.name || 'Misconduct').trim() || 'Misconduct';
+      const count = Math.round(money(line?.count));
+      rows.push({
+        key: `misconduct:${label.toLowerCase()}`,
+        label: count > 1 ? `${label} (×${count})` : label,
+        value: roundMoney(line?.amount),
+      });
+    });
+  } else if (misconductTotal > 0) {
+    rows.push({ key: 'misconductDeduction', label: 'Misconduct Deductions', value: misconductTotal });
+  }
   const partsSum = roundMoney(rows.reduce((sum, row) => sum + row.value, 0));
   const storedTotal = roundMoney(payrollRow?.totalDeductions);
   if (storedTotal > partsSum + 0.009) {
     const otherRow = rows.find((row) => row.key === 'otherDeduction');
-    const remainder = roundMoney(storedTotal - partsSum);
-    if (otherRow) {
-      otherRow.value = roundMoney(otherRow.value + remainder);
-    } else {
-      rows.push({ key: 'otherDeduction', label: 'Other Deductions / Loans', value: remainder });
-    }
+    otherRow.value = roundMoney(otherRow.value + (storedTotal - partsSum));
   }
   const total = roundMoney(rows.reduce((sum, row) => sum + row.value, 0));
   return { rows, total };
@@ -105,46 +141,73 @@ const employeeMonthKey = (row) => String(row?.employeeId || row?.employee || '')
 const computePayrollYtd = ({ payrollRow, allPayrollRows = [] }) => {
   const employeeKey = employeeMonthKey(payrollRow);
   const currentMonth = String(payrollRow?.month || '').slice(0, 7);
-  const empty = {
-    grossPay: 0,
-    totalDeductions: 0,
-    netPay: 0,
-    earnings: {},
-    deductions: {},
-  };
-  if (!employeeKey) {
-    const currentEarnings = buildEarningsBreakdown(payrollRow);
-    const currentDeductions = buildDeductionsBreakdown(payrollRow);
-    return {
-      grossPay: currentEarnings.total,
-      totalDeductions: currentDeductions.total,
-      netPay: money(payrollRow?.netPayable),
-      earnings: Object.fromEntries(currentEarnings.rows.map((row) => [row.key, row.value])),
-      deductions: Object.fromEntries(currentDeductions.rows.map((row) => [row.key, row.value])),
-    };
-  }
-  return (Array.isArray(allPayrollRows) ? allPayrollRows : []).reduce((acc, row) => {
-    if (employeeMonthKey(row) !== employeeKey) {
+  const sourceRows = employeeKey
+    ? (Array.isArray(allPayrollRows) ? allPayrollRows : []).filter((row) => {
+        if (employeeMonthKey(row) !== employeeKey) {
+          return false;
+        }
+        const rowMonth = String(row?.month || '').slice(0, 7);
+        return !(currentMonth && rowMonth && rowMonth > currentMonth);
+      })
+    : [];
+  const rows = sourceRows.length > 0 ? sourceRows : [payrollRow];
+  return rows.reduce(
+    (acc, row) => {
+      const earnings = buildEarningsBreakdown(row);
+      const deductions = buildDeductionsBreakdown(row);
+      earnings.rows.forEach((line) => {
+        acc.earnings[line.key] = roundMoney((acc.earnings[line.key] || 0) + line.value);
+      });
+      deductions.rows.forEach((line) => {
+        acc.deductions[line.key] = roundMoney((acc.deductions[line.key] || 0) + line.value);
+      });
+      acc.grossPay = roundMoney(acc.grossPay + earnings.total);
+      acc.totalDeductions = roundMoney(acc.totalDeductions + deductions.total);
+      acc.netPay = roundMoney(acc.netPay + money(row?.netPayable));
       return acc;
-    }
-    const rowMonth = String(row?.month || '').slice(0, 7);
-    if (currentMonth && rowMonth && rowMonth > currentMonth) {
-      return acc;
-    }
-    const earnings = buildEarningsBreakdown(row);
-    const deductions = buildDeductionsBreakdown(row);
-    earnings.rows.forEach((line) => {
-      acc.earnings[line.key] = roundMoney((acc.earnings[line.key] || 0) + line.value);
-    });
-    deductions.rows.forEach((line) => {
-      acc.deductions[line.key] = roundMoney((acc.deductions[line.key] || 0) + line.value);
-    });
-    acc.grossPay = roundMoney(acc.grossPay + earnings.total);
-    acc.totalDeductions = roundMoney(acc.totalDeductions + deductions.total);
-    acc.netPay = roundMoney(acc.netPay + money(row?.netPayable));
-    return acc;
-  }, empty);
+    },
+    { grossPay: 0, totalDeductions: 0, netPay: 0, earnings: {}, deductions: {} }
+  );
 };
+
+const visibleLines = (rows, ytdValues) =>
+  rows.filter((row) => row.always || row.value > 0 || money(ytdValues[row.key]) > 0);
+
+const initialsOf = (name) =>
+  String(name || '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0].toUpperCase())
+    .join('') || 'HR';
+
+function LineTable({ title, rows, ytdValues, totalLabel, total, ytdTotal, currencyCode }) {
+  return (
+    <table className="payslip-table">
+      <thead>
+        <tr>
+          <th>{title}</th>
+          <th className="payslip-num">Current</th>
+          <th className="payslip-num">YTD</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.key}>
+            <td>{row.label}</td>
+            <td className="payslip-num">{formatCurrency(row.value, currencyCode)}</td>
+            <td className="payslip-num payslip-muted">{formatCurrency(ytdValues[row.key] || 0, currencyCode)}</td>
+          </tr>
+        ))}
+        <tr className="payslip-total-row">
+          <td>{totalLabel}</td>
+          <td className="payslip-num">{formatCurrency(total, currencyCode)}</td>
+          <td className="payslip-num">{formatCurrency(ytdTotal, currencyCode)}</td>
+        </tr>
+      </tbody>
+    </table>
+  );
+}
 
 export function PayslipDocument({ company, employee, payroll, payrollRow, allPayrollRows, currency, documentRef }) {
   const currencyCode = String(currency || company?.defaultCurrency || DEFAULT_CURRENCY_CODE).toUpperCase();
@@ -159,206 +222,150 @@ export function PayslipDocument({ company, employee, payroll, payrollRow, allPay
     [payrollRow, allPayrollRows]
   );
   const netPay = roundMoney(money(payrollRow?.netPayable) || earnings.total - deductions.total);
+  const earningRows = visibleLines(earnings.rows, ytd.earnings);
+  const deductionRows = visibleLines(deductions.rows, ytd.deductions);
+  const contactLines = [
+    company?.companyAddress,
+    [company?.companyPhone ? `Tel: ${company.companyPhone}` : '', company?.companyEmail || ''].filter(Boolean).join('  |  '),
+    company?.companyWebsite,
+  ].filter((line) => String(line || '').trim());
+  const accountLabel = payrollRow?.bankAccountNumber
+    ? `${payrollRow.bankName || 'Bank'} • ${payrollRow.bankAccountNumber}`
+    : payrollRow?.mobileMoneyNumber
+      ? `${payrollRow.mobileMoneyNetwork || 'Mobile Money'} • ${payrollRow.mobileMoneyNumber}`
+      : '';
+  const detailItems = [
+    ['Employee Name', employee?.fullName || payrollRow?.employee],
+    ['Employee ID', employee?.employeeId || payrollRow?.employeeId],
+    ['Position', employee?.position],
+    ['Department', employee?.department],
+    ['Pay Type', payroll?.payType || 'Monthly'],
+    ['Working Days', payroll?.workingDays || payrollRow?.workingDays],
+    ['Days Absent', money(payrollRow?.absentDays) > 0 ? Math.round(money(payrollRow.absentDays)) : ''],
+    ['Tax ID (PAYE)', employee?.taxId || payrollRow?.taxId],
+    ['Pension No.', employee?.pensionId || payrollRow?.pensionId],
+    ['Health Insurance No.', employee?.nhimaNumber || payrollRow?.nhimaNumber],
+    ['Payment Method', payroll?.paymentMethod || 'Bank Transfer'],
+    ['Account', accountLabel],
+  ].filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '' && String(value) !== '—');
+  const signatoryName = String(company?.payslipSignatoryName || '').trim();
+  const signatoryTitle = String(company?.payslipSignatoryTitle || '').trim() || 'HR / Payroll';
+  const footerNote =
+    String(company?.payslipFooterNote || '').trim() ||
+    'This is a computer-generated payslip. Please contact HR / Payroll with any questions about this payslip.';
 
   return (
-    <div className="payslip-document" ref={documentRef} style={{ background: '#fff' }}>
-      <div className="payslip-letterhead" style={{ background: `linear-gradient(135deg, ${primaryColor} 0%, ${secondaryColor} 100%)` }}>
-        <div>
-          <div className="payslip-company-name">{companyName}</div>
-          <div className="payslip-company-contact">
-            {company?.companyAddress ? <span>{company.companyAddress}</span> : null}
-            {company?.companyPhone || company?.companyEmail ? (
-              <span>
-                {company?.companyPhone ? <>Tel: {company.companyPhone}{company?.companyEmail ? ' • ' : null}</> : null}
-                {company?.companyEmail ? <>Email: {company.companyEmail}</> : null}
-              </span>
+    <div className="payslip-document" ref={documentRef} style={{ '--payslip-primary': primaryColor, '--payslip-secondary': secondaryColor }}>
+      <header className="payslip-letterhead">
+        <div className="payslip-brand">
+          {logoUrl ? (
+            <img className="payslip-logo" src={logoUrl} alt={`${companyName} logo`} />
+          ) : (
+            <div className="payslip-logo payslip-logo-fallback">{initialsOf(companyName)}</div>
+          )}
+          <div>
+            <div className="payslip-company-name">{companyName}</div>
+            {company?.companyTagline ? <div className="payslip-company-tagline">{company.companyTagline}</div> : null}
+            {company?.companyRegistrationNumber ? (
+              <div className="payslip-company-reg">Reg. No: {company.companyRegistrationNumber}</div>
             ) : null}
-            {company?.companyWebsite ? <span>{company.companyWebsite}</span> : null}
           </div>
         </div>
-        <div className="payslip-title">
-          <span>PAYSLIP</span>
-        </div>
-        {logoUrl ? (
-          <div className="payslip-logo">
-            <img src={logoUrl} alt={`${companyName} logo`} />
+        {contactLines.length > 0 ? (
+          <div className="payslip-company-contact">
+            {contactLines.map((line) => (
+              <span key={line}>{line}</span>
+            ))}
           </div>
         ) : null}
-      </div>
+      </header>
+      <div className="payslip-rule" />
 
-      <div className="payslip-grid">
-        <div className="payslip-panel payslip-employee-info">
-          <div className="payslip-panel-title">EMPLOYEE INFORMATION</div>
-          <div className="payslip-rows">
-            <div>
-              <span>Full Name</span>
-              <strong>{employee?.fullName || payrollRow?.employee || '—'}</strong>
-            </div>
-            {employee?.address || employee?.location ? (
-              <div>
-                <span>Address</span>
-                <strong>{employee.address || employee.location || '—'}</strong>
-              </div>
-            ) : null}
-            {employee?.phone || payrollRow?.mobileMoneyNumber ? (
-              <div>
-                <span>Phone</span>
-                <strong>{employee.phone || payrollRow.mobileMoneyNumber || '—'}</strong>
-              </div>
-            ) : null}
-            {employee?.email ? (
-              <div>
-                <span>Email</span>
-                <strong>{employee.email || '—'}</strong>
-              </div>
-            ) : null}
-            <div>
-              <span>Employee ID</span>
-              <strong>{employee?.employeeId || payrollRow?.employeeId || '—'}</strong>
-            </div>
-            {employee?.department || employee?.position ? (
-              <div>
-                <span>Department / Role</span>
-                <strong>
-                  {employee?.department || '—'}
-                  {employee?.position ? ` • ${employee.position}` : ''}
-                </strong>
-              </div>
-            ) : null}
-            {employee?.taxId || payrollRow?.taxId ? (
-              <div>
-                <span>Tax ID (PAYE)</span>
-                <strong>{employee.taxId || payrollRow.taxId || '—'}</strong>
-              </div>
-            ) : null}
-            {employee?.pensionId || payrollRow?.pensionId ? (
-              <div>
-                <span>Pension ID</span>
-                <strong>{employee.pensionId || payrollRow.pensionId || '—'}</strong>
-              </div>
-            ) : null}
-            {employee?.nhimaNumber || payrollRow?.nhimaNumber ? (
-              <div>
-                <span>Health Insurance ID</span>
-                <strong>{employee.nhimaNumber || payrollRow.nhimaNumber || '—'}</strong>
-              </div>
-            ) : null}
+      <section className="payslip-title-row">
+        <h1>PAYSLIP</h1>
+        <dl>
+          <div>
+            <dt>Period</dt>
+            <dd>{payroll?.period || payrollRow?.month || '—'}</dd>
           </div>
+          <div>
+            <dt>Payroll #</dt>
+            <dd>{payroll?.payrollId || payrollRow?.id || '—'}</dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd>{payroll?.status || payrollRow?.status || '—'}</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section className="payslip-details">
+        {detailItems.map(([label, value]) => (
+          <div key={label}>
+            <span>{label}</span>
+            <strong>{value}</strong>
+          </div>
+        ))}
+      </section>
+
+      <section className="payslip-tables">
+        <LineTable
+          title="Earnings"
+          rows={earningRows}
+          ytdValues={ytd.earnings}
+          totalLabel="Gross Pay"
+          total={earnings.total}
+          ytdTotal={ytd.grossPay}
+          currencyCode={currencyCode}
+        />
+        <LineTable
+          title="Deductions"
+          rows={deductionRows}
+          ytdValues={ytd.deductions}
+          totalLabel="Total Deductions"
+          total={deductions.total}
+          ytdTotal={ytd.totalDeductions}
+          currencyCode={currencyCode}
+        />
+      </section>
+
+      <section className="payslip-summary">
+        <div>
+          <span>Gross Pay</span>
+          <strong>{formatCurrency(earnings.total, currencyCode)}</strong>
         </div>
-
-        <div className="payslip-panel payslip-pay-info">
-          <div className="payslip-info-grid">
-            <div>
-              <span className="payslip-info-label">PAY DATE</span>
-              <strong>{payroll?.payDate || payrollRow?.month || '—'}</strong>
-            </div>
-            <div>
-              <span className="payslip-info-label">PAY TYPE</span>
-              <strong>{payroll?.payType || 'Monthly'}</strong>
-            </div>
-            <div>
-              <span className="payslip-info-label">PERIOD</span>
-              <strong>{payroll?.period || payrollRow?.month || '—'}</strong>
-            </div>
-            <div>
-              <span className="payslip-info-label">PAYROLL #</span>
-              <strong>{payroll?.payrollId || payrollRow?.id || '—'}</strong>
-            </div>
-            <div>
-              <span className="payslip-info-label">STATUS</span>
-              <strong>{payroll?.status || payrollRow?.status || '—'}</strong>
-            </div>
-            <div>
-              <span className="payslip-info-label">WORKING DAYS</span>
-              <strong>{payroll?.workingDays || payrollRow?.workingDays || '—'}</strong>
-            </div>
-          </div>
-          <div className="payslip-payment-method">
-            <span>Payment Method:</span>
-            <strong>{payroll?.paymentMethod || 'Bank Transfer'}</strong>
-          </div>
+        <div>
+          <span>Total Deductions</span>
+          <strong>{formatCurrency(deductions.total, currencyCode)}</strong>
         </div>
-      </div>
-
-      <div className="payslip-table-card">
-        <table className="payslip-table">
-          <thead>
-            <tr>
-              <th className="payslip-table-header" style={{ background: primaryColor }}>
-                EARNINGS
-              </th>
-              <th className="payslip-table-header payslip-num" style={{ background: primaryColor }}>
-                CURRENT
-              </th>
-              <th className="payslip-table-header payslip-num payslip-table-header-alt" style={{ background: secondaryColor }}>
-                YTD
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {earnings.rows.map((row) => (
-              <tr key={`earn-${row.key}`}>
-                <td>{row.label}</td>
-                <td className="payslip-num payslip-strong">{formatCurrency(row.value, currencyCode)}</td>
-                <td className="payslip-num payslip-alt">{formatCurrency(ytd.earnings[row.key] || 0, currencyCode)}</td>
-              </tr>
-            ))}
-            <tr className="payslip-table-total">
-              <td className="payslip-total-label">GROSS PAY</td>
-              <td className="payslip-num payslip-strong payslip-total-value">{formatCurrency(earnings.total, currencyCode)}</td>
-              <td className="payslip-num payslip-alt payslip-strong payslip-total-value">{formatCurrency(ytd.grossPay, currencyCode)}</td>
-            </tr>
-          </tbody>
-        </table>
-
-        <table className="payslip-table">
-          <thead>
-            <tr>
-              <th className="payslip-table-header" style={{ background: primaryColor }}>
-                DEDUCTIONS
-              </th>
-              <th className="payslip-table-header payslip-num" style={{ background: primaryColor }}>
-                CURRENT
-              </th>
-              <th className="payslip-table-header payslip-num payslip-table-header-alt" style={{ background: secondaryColor }}>
-                YTD
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {deductions.rows.map((row) => (
-              <tr key={`ded-${row.key}`}>
-                <td>{row.label}</td>
-                <td className="payslip-num payslip-strong">{formatCurrency(row.value, currencyCode)}</td>
-                <td className="payslip-num payslip-alt">{formatCurrency(ytd.deductions[row.key] || 0, currencyCode)}</td>
-              </tr>
-            ))}
-            <tr className="payslip-table-total">
-              <td className="payslip-total-label">TOTAL DEDUCTIONS</td>
-              <td className="payslip-num payslip-strong payslip-total-value">{formatCurrency(deductions.total, currencyCode)}</td>
-              <td className="payslip-num payslip-alt payslip-strong payslip-total-value">{formatCurrency(ytd.totalDeductions, currencyCode)}</td>
-            </tr>
-          </tbody>
-        </table>
-
-        <div className="payslip-net-pay-section">
-          <div className="payslip-net-pay-tile" style={{ borderTop: `4px solid ${primaryColor}` }}>
-            <span>NET PAY</span>
-            <strong>{formatCurrency(netPay, currencyCode)}</strong>
-          </div>
-          <div className="payslip-net-pay-tile payslip-net-pay-tile-alt" style={{ borderTop: `4px solid ${secondaryColor}` }}>
-            <span>YTD NET PAY</span>
-            <strong>{formatCurrency(ytd.netPay, currencyCode)}</strong>
-          </div>
+        <div className="payslip-summary-net">
+          <span>Net Pay</span>
+          <strong>{formatCurrency(netPay, currencyCode)}</strong>
+          <small>YTD {formatCurrency(ytd.netPay, currencyCode)}</small>
         </div>
-      </div>
+      </section>
 
-      <div className="payslip-footer">
-        <p>If you have any questions about this payslip, please contact your HR / Payroll administrator.</p>
+      <section className="payslip-signatures">
+        <div>
+          <div className="payslip-signature-line" />
+          <strong>{signatoryName || ' '}</strong>
+          <span>{signatoryTitle}</span>
+        </div>
+        <div>
+          <div className="payslip-signature-line" />
+          <strong>{employee?.fullName || payrollRow?.employee || ' '}</strong>
+          <span>Employee</span>
+        </div>
+      </section>
+
+      <footer className="payslip-footer">
+        <p>{footerNote}</p>
         <p>
-          This document was generated by <strong>{companyName}</strong>.
+          {companyName}
+          {company?.companyEmail ? ` • ${company.companyEmail}` : ''}
+          {company?.companyPhone ? ` • ${company.companyPhone}` : ''}
         </p>
-      </div>
+      </footer>
     </div>
   );
 }

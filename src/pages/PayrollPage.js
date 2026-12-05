@@ -10,6 +10,7 @@ export default function PayrollPage({
   payrollGenerating,
   payrollGenerateMessage,
   handleGeneratePayroll,
+  misconductPanel = null,
 }) {
   return (
     <>
@@ -43,6 +44,7 @@ export default function PayrollPage({
         </button>
       </div>
       {payrollGenerateMessage ? <p className="settings-action-status">{payrollGenerateMessage}</p> : null}
+      {misconductPanel}
       {payrollLoansForModal.length > 0 ? (
         <div className="employee-ops-card">
           <div className="employee-ops-header">
