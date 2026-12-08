@@ -430,17 +430,85 @@ function isLoanCountableRecord(record) {
   return status === 'active' || status === 'approved';
 }
 
+function normalizeLoanApprovalStage(value, fallback = 'Pending') {
+  const normalized = String(value || '').trim();
+  if (!normalized) {
+    return fallback;
+  }
+  const lower = normalized.toLowerCase();
+  if (lower === 'approved') {
+    return 'Approved';
+  }
+  if (lower === 'rejected') {
+    return 'Rejected';
+  }
+  if (lower === 'pending') {
+    return 'Pending';
+  }
+  return normalized;
+}
+
+function deriveLoanWorkflowStatus({ departmentApproval, hrApproval, managerApproval, status }) {
+  const department = normalizeLoanApprovalStage(departmentApproval);
+  const hr = normalizeLoanApprovalStage(hrApproval);
+  const manager = normalizeLoanApprovalStage(managerApproval);
+  const statusLower = String(status || '').trim().toLowerCase();
+  if (statusLower === 'closed' || statusLower === 'active') {
+    return statusLower === 'closed' ? 'Closed' : 'Active';
+  }
+  if (department === 'Rejected' || hr === 'Rejected' || manager === 'Rejected' || statusLower === 'rejected') {
+    return 'Rejected';
+  }
+  if (department !== 'Approved') {
+    return 'Pending Department';
+  }
+  if (hr !== 'Approved') {
+    return 'Pending HR';
+  }
+  if (manager !== 'Approved') {
+    return 'Pending Manager';
+  }
+  return statusLower === 'approved' || statusLower === 'active' ? String(status || 'Approved') : 'Approved';
+}
+
+function normalizeLoanApprovalRecord(record) {
+  const source = record || {};
+  const statusLower = String(source.status || '').trim().toLowerCase();
+  const inferredComplete = statusLower === 'approved' || statusLower === 'active' || statusLower === 'closed';
+  const inferredRejected = statusLower === 'rejected';
+  const fallbackStage = inferredComplete ? 'Approved' : inferredRejected ? 'Rejected' : 'Pending';
+  const departmentApproval = normalizeLoanApprovalStage(source.departmentApproval || source.supervisorApproval, fallbackStage);
+  const hrApproval = normalizeLoanApprovalStage(source.hrApproval, fallbackStage);
+  const managerApproval = normalizeLoanApprovalStage(
+    source.managerApproval || source.finalManagerApproval || source.branchManagerApproval,
+    fallbackStage
+  );
+  return {
+    ...source,
+    departmentApproval,
+    hrApproval,
+    managerApproval,
+    status: deriveLoanWorkflowStatus({
+      departmentApproval,
+      hrApproval,
+      managerApproval,
+      status: source.status,
+    }),
+  };
+}
+
 function getLoanViewStatusForTab(record, viewTab = 'requests') {
+  const normalized = normalizeLoanApprovalRecord(record);
   if (viewTab === 'department') {
-    return String(record?.departmentApproval || 'Pending').trim() || 'Pending';
+    return normalized.departmentApproval;
   }
   if (viewTab === 'hr') {
-    return String(record?.hrApproval || 'Pending').trim() || 'Pending';
+    return normalized.hrApproval;
   }
   if (viewTab === 'manager') {
-    return String(record?.managerApproval || 'Pending').trim() || 'Pending';
+    return normalized.managerApproval;
   }
-  return String(record?.status || 'Pending').trim() || 'Pending';
+  return normalized.status || 'Pending';
 }
 
 function getLoanListView(records, query = {}, authUser = null) {
@@ -453,7 +521,7 @@ function getLoanListView(records, query = {}, authUser = null) {
   const pageSize = Math.min(250, Math.max(1, Number(query.pageSize) || 25));
   const page = Math.max(1, Number(query.page) || 1);
 
-  let scopedRows = Array.isArray(records) ? records : [];
+  let scopedRows = (Array.isArray(records) ? records : []).map((row) => normalizeLoanApprovalRecord(row));
   if (normalizedRole === 'employee') {
     scopedRows = scopedRows.filter((row) => {
       const rowEmployeeId = String(row?.employeeId || '').trim();
@@ -4693,7 +4761,7 @@ app.get('/api/modules/:moduleId', async (req, res) => {
         return;
       }
       if (moduleId === 'loan-records' && String(req.query?.mode || '').trim().toLowerCase() === 'page') {
-        const payload = getLoanListView(records, req.query, req.user);
+        const payload = getLoanListView(records, req.query, req.authUser);
         res.json(setHotReadCache(moduleCacheKey, payload));
         return;
       }
@@ -5308,6 +5376,15 @@ app.post('/api/modules/:moduleId', async (req, res) => {
       }
       incoming = prepared.record;
     }
+    if (moduleId === 'loan-records') {
+      incoming = normalizeLoanApprovalRecord({
+        ...incoming,
+        departmentApproval: incoming?.departmentApproval || 'Pending',
+        hrApproval: incoming?.hrApproval || 'Pending',
+        managerApproval: incoming?.managerApproval || 'Pending',
+        status: incoming?.status || 'Pending Department',
+      });
+    }
     if (moduleId === 'employee-management') {
       const incomingId = String(incoming?.id || '').trim().toUpperCase();
       if (!incomingId) {
@@ -5446,6 +5523,9 @@ app.put('/api/modules/:moduleId/:recordId', async (req, res) => {
         return;
       }
       mergedRequest = prepared.record;
+    }
+    if (moduleId === 'loan-records') {
+      mergedRequest = normalizeLoanApprovalRecord(mergedRequest);
     }
     const normalized =
       moduleId === 'attendance-time'
