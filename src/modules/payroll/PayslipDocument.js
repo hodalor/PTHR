@@ -255,7 +255,12 @@ export function PayslipDocument({ company, employee, payroll, payrollRow, allPay
     'This is a computer-generated payslip. Please contact HR / Payroll with any questions about this payslip.';
 
   return (
-    <div className="payslip-document" ref={documentRef} style={{ '--payslip-primary': primaryColor, '--payslip-secondary': secondaryColor }}>
+    <div
+      className="payslip-document"
+      data-payslip-layout="letterhead-v2"
+      ref={documentRef}
+      style={{ '--payslip-primary': primaryColor, '--payslip-secondary': secondaryColor }}
+    >
       <header className="payslip-letterhead">
         <div className="payslip-brand">
           {logoUrl ? (

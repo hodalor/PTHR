@@ -1,3 +1,21 @@
+const normalizeStage = (value) => {
+  const normalized = String(value || '').trim();
+  if (!normalized) {
+    return 'Pending';
+  }
+  const lower = normalized.toLowerCase();
+  if (lower === 'approved') {
+    return 'Approved';
+  }
+  if (lower === 'rejected') {
+    return 'Rejected';
+  }
+  if (lower === 'pending') {
+    return 'Pending';
+  }
+  return normalized;
+};
+
 export default function LeaveApprovalPanel({
   selectedLeaveDetailRow,
   leaveViewTab,
@@ -13,23 +31,32 @@ export default function LeaveApprovalPanel({
   if (!selectedLeaveDetailRow) {
     return null;
   }
+  const departmentApproval = normalizeStage(
+    selectedLeaveDetailRow.departmentApproval || selectedLeaveDetailRow.supervisorApproval
+  );
+  const hrApproval = normalizeStage(selectedLeaveDetailRow.hrApproval);
+  const managerApproval = normalizeStage(selectedLeaveDetailRow.managerApproval);
+  const saving = leaveApprovalSavingId === selectedLeaveDetailRow.id;
+  const canDepartmentAct = departmentApproval === 'Pending';
+  const canHrAct = departmentApproval === 'Approved' && hrApproval === 'Pending';
+  const canManagerAct =
+    departmentApproval === 'Approved' && hrApproval === 'Approved' && managerApproval === 'Pending';
+
   return (
     <div className="penalty-action-card">
       <strong>Leave Approval Details</strong>
       <span>
-        {selectedLeaveDetailRow.startDate} → {selectedLeaveDetailRow.endDate} • {selectedLeaveDetailRow.daysRequested} day(s) •{' '}
-        {selectedLeaveDetailRow.type}
+        {selectedLeaveDetailRow.startDate} → {selectedLeaveDetailRow.endDate} • {selectedLeaveDetailRow.daysRequested}{' '}
+        day(s) • {selectedLeaveDetailRow.type}
       </span>
       <span>{selectedLeaveDetailRow.reason || 'No reason provided.'}</span>
       <div className="details-badges">
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(selectedLeaveDetailRow.departmentApproval)}`}>
-          Department: {selectedLeaveDetailRow.departmentApproval}
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(departmentApproval)}`}>
+          Department: {departmentApproval}
         </span>
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(selectedLeaveDetailRow.hrApproval)}`}>
-          HR: {selectedLeaveDetailRow.hrApproval}
-        </span>
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(selectedLeaveDetailRow.managerApproval)}`}>
-          Manager: {selectedLeaveDetailRow.managerApproval}
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(hrApproval)}`}>HR: {hrApproval}</span>
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(managerApproval)}`}>
+          Manager: {managerApproval}
         </span>
       </div>
       <div className="details-grid-table">
@@ -98,10 +125,7 @@ export default function LeaveApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn"
-                  disabled={
-                    String(selectedLeaveDetailRow.departmentApproval || '') !== 'Pending' ||
-                    leaveApprovalSavingId === selectedLeaveDetailRow.id
-                  }
+                  disabled={!canDepartmentAct || saving}
                   onClick={() => handleDepartmentLeaveDecision(selectedLeaveDetailRow.id, 'Approved')}
                 >
                   Approve
@@ -109,10 +133,7 @@ export default function LeaveApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn danger"
-                  disabled={
-                    String(selectedLeaveDetailRow.departmentApproval || '') !== 'Pending' ||
-                    leaveApprovalSavingId === selectedLeaveDetailRow.id
-                  }
+                  disabled={!canDepartmentAct || saving}
                   onClick={() => handleDepartmentLeaveDecision(selectedLeaveDetailRow.id, 'Rejected')}
                 >
                   Reject
@@ -124,11 +145,7 @@ export default function LeaveApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn"
-                  disabled={
-                    String(selectedLeaveDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLeaveDetailRow.hrApproval || '') !== 'Pending' ||
-                    leaveApprovalSavingId === selectedLeaveDetailRow.id
-                  }
+                  disabled={!canHrAct || saving}
                   onClick={() => handleHrLeaveDecision(selectedLeaveDetailRow.id, 'Approved')}
                 >
                   Approve
@@ -136,10 +153,7 @@ export default function LeaveApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn danger"
-                  disabled={
-                    String(selectedLeaveDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLeaveDetailRow.hrApproval || '') !== 'Pending'
-                  }
+                  disabled={!canHrAct || saving}
                   onClick={() => handleHrLeaveDecision(selectedLeaveDetailRow.id, 'Rejected')}
                 >
                   Reject
@@ -151,12 +165,7 @@ export default function LeaveApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn"
-                  disabled={
-                    String(selectedLeaveDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLeaveDetailRow.hrApproval || '') !== 'Approved' ||
-                    String(selectedLeaveDetailRow.managerApproval || '') !== 'Pending' ||
-                    leaveApprovalSavingId === selectedLeaveDetailRow.id
-                  }
+                  disabled={!canManagerAct || saving}
                   onClick={() => handleManagerLeaveDecision(selectedLeaveDetailRow.id, 'Approved')}
                 >
                   Approve
@@ -164,11 +173,7 @@ export default function LeaveApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn danger"
-                  disabled={
-                    String(selectedLeaveDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLeaveDetailRow.hrApproval || '') !== 'Approved' ||
-                    String(selectedLeaveDetailRow.managerApproval || '') !== 'Pending'
-                  }
+                  disabled={!canManagerAct || saving}
                   onClick={() => handleManagerLeaveDecision(selectedLeaveDetailRow.id, 'Rejected')}
                 >
                   Reject
@@ -181,4 +186,3 @@ export default function LeaveApprovalPanel({
     </div>
   );
 }
-

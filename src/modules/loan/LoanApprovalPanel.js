@@ -1,3 +1,21 @@
+const normalizeStage = (value) => {
+  const normalized = String(value || '').trim();
+  if (!normalized) {
+    return 'Pending';
+  }
+  const lower = normalized.toLowerCase();
+  if (lower === 'approved') {
+    return 'Approved';
+  }
+  if (lower === 'rejected') {
+    return 'Rejected';
+  }
+  if (lower === 'pending') {
+    return 'Pending';
+  }
+  return normalized;
+};
+
 export default function LoanApprovalPanel({
   selectedLoanDetailRow,
   loanViewTab,
@@ -13,6 +31,15 @@ export default function LoanApprovalPanel({
   if (!selectedLoanDetailRow) {
     return null;
   }
+  const departmentApproval = normalizeStage(selectedLoanDetailRow.departmentApproval);
+  const hrApproval = normalizeStage(selectedLoanDetailRow.hrApproval);
+  const managerApproval = normalizeStage(selectedLoanDetailRow.managerApproval);
+  const saving = loanApprovalSavingId === selectedLoanDetailRow.id;
+  const canDepartmentAct = departmentApproval === 'Pending';
+  const canHrAct = departmentApproval === 'Approved' && hrApproval === 'Pending';
+  const canManagerAct =
+    departmentApproval === 'Approved' && hrApproval === 'Approved' && managerApproval === 'Pending';
+
   return (
     <div className="penalty-action-card">
       <strong>Loan Approval Details</strong>
@@ -22,14 +49,12 @@ export default function LoanApprovalPanel({
       </span>
       <span>{selectedLoanDetailRow.purpose || selectedLoanDetailRow.reason || 'No purpose provided.'}</span>
       <div className="details-badges">
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(selectedLoanDetailRow.departmentApproval)}`}>
-          Department: {selectedLoanDetailRow.departmentApproval}
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(departmentApproval)}`}>
+          Department: {departmentApproval}
         </span>
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(selectedLoanDetailRow.hrApproval)}`}>
-          HR: {selectedLoanDetailRow.hrApproval}
-        </span>
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(selectedLoanDetailRow.managerApproval)}`}>
-          Manager: {selectedLoanDetailRow.managerApproval}
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(hrApproval)}`}>HR: {hrApproval}</span>
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(managerApproval)}`}>
+          Manager: {managerApproval}
         </span>
       </div>
       <div className="details-grid-table">
@@ -96,10 +121,7 @@ export default function LoanApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn"
-                  disabled={
-                    String(selectedLoanDetailRow.departmentApproval || '') !== 'Pending' ||
-                    loanApprovalSavingId === selectedLoanDetailRow.id
-                  }
+                  disabled={!canDepartmentAct || saving}
                   onClick={() => handleDepartmentLoanDecision(selectedLoanDetailRow.id, 'Approved')}
                 >
                   Approve
@@ -107,10 +129,7 @@ export default function LoanApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn danger"
-                  disabled={
-                    String(selectedLoanDetailRow.departmentApproval || '') !== 'Pending' ||
-                    loanApprovalSavingId === selectedLoanDetailRow.id
-                  }
+                  disabled={!canDepartmentAct || saving}
                   onClick={() => handleDepartmentLoanDecision(selectedLoanDetailRow.id, 'Rejected')}
                 >
                   Reject
@@ -122,11 +141,7 @@ export default function LoanApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn"
-                  disabled={
-                    String(selectedLoanDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLoanDetailRow.hrApproval || '') !== 'Pending' ||
-                    loanApprovalSavingId === selectedLoanDetailRow.id
-                  }
+                  disabled={!canHrAct || saving}
                   onClick={() => handleHrLoanDecision(selectedLoanDetailRow.id, 'Approved')}
                 >
                   Approve
@@ -134,11 +149,7 @@ export default function LoanApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn danger"
-                  disabled={
-                    String(selectedLoanDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLoanDetailRow.hrApproval || '') !== 'Pending' ||
-                    loanApprovalSavingId === selectedLoanDetailRow.id
-                  }
+                  disabled={!canHrAct || saving}
                   onClick={() => handleHrLoanDecision(selectedLoanDetailRow.id, 'Rejected')}
                 >
                   Reject
@@ -150,12 +161,7 @@ export default function LoanApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn"
-                  disabled={
-                    String(selectedLoanDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLoanDetailRow.hrApproval || '') !== 'Approved' ||
-                    String(selectedLoanDetailRow.managerApproval || '') !== 'Pending' ||
-                    loanApprovalSavingId === selectedLoanDetailRow.id
-                  }
+                  disabled={!canManagerAct || saving}
                   onClick={() => handleManagerLoanDecision(selectedLoanDetailRow.id, 'Approved')}
                 >
                   Approve
@@ -163,12 +169,7 @@ export default function LoanApprovalPanel({
                 <button
                   type="button"
                   className="mini-btn danger"
-                  disabled={
-                    String(selectedLoanDetailRow.departmentApproval || '') !== 'Approved' ||
-                    String(selectedLoanDetailRow.hrApproval || '') !== 'Approved' ||
-                    String(selectedLoanDetailRow.managerApproval || '') !== 'Pending' ||
-                    loanApprovalSavingId === selectedLoanDetailRow.id
-                  }
+                  disabled={!canManagerAct || saving}
                   onClick={() => handleManagerLoanDecision(selectedLoanDetailRow.id, 'Rejected')}
                 >
                   Reject
@@ -176,9 +177,17 @@ export default function LoanApprovalPanel({
               </>
             ) : null}
           </div>
+          {!canDepartmentAct && loanViewTab === 'department' ? (
+            <p className="settings-help-text">This loan is no longer waiting for department approval.</p>
+          ) : null}
+          {loanViewTab === 'hr' && !canHrAct ? (
+            <p className="settings-help-text">Department must approve first, and HR must still be Pending.</p>
+          ) : null}
+          {loanViewTab === 'manager' && !canManagerAct ? (
+            <p className="settings-help-text">Department and HR must approve first, and Manager must still be Pending.</p>
+          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
-

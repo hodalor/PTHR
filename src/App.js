@@ -1760,7 +1760,21 @@ function App({ initialModuleId }) {
     const warmCacheScope = `${tenantCacheKey}::${userCacheKey}::loan-records::page::${requestParams}`;
     const warmCachedPayload = readWarmCache(warmCacheScope);
     if (warmCachedPayload?.payload) {
-      setLoanPageRows(Array.isArray(warmCachedPayload.payload.records) ? warmCachedPayload.payload.records : []);
+      setLoanPageRows((Array.isArray(warmCachedPayload.payload.records) ? warmCachedPayload.payload.records : []).map((row) => {
+          const statusLower = String(row?.status || '').trim().toLowerCase();
+          const fallback =
+            statusLower === 'approved' || statusLower === 'active' || statusLower === 'closed'
+              ? 'Approved'
+              : statusLower === 'rejected'
+                ? 'Rejected'
+                : 'Pending';
+          return {
+            ...row,
+            departmentApproval: String(row?.departmentApproval || '').trim() || fallback,
+            hrApproval: String(row?.hrApproval || '').trim() || fallback,
+            managerApproval: String(row?.managerApproval || '').trim() || fallback,
+          };
+        }));
       setLoanPageMeta(warmCachedPayload.payload.meta || null);
       if (loanPageRefreshCounter === 0 && Date.now() - Number(warmCachedPayload.fetchedAt || 0) < 15000) {
         setLoanPageLoading(false);
@@ -1784,7 +1798,21 @@ function App({ initialModuleId }) {
           records: Array.isArray(data?.records) ? data.records : [],
           meta: data?.meta || null,
         });
-        setLoanPageRows(Array.isArray(data?.records) ? data.records : []);
+        setLoanPageRows((Array.isArray(data?.records) ? data?.records : []).map((row) => {
+          const statusLower = String(row?.status || '').trim().toLowerCase();
+          const fallback =
+            statusLower === 'approved' || statusLower === 'active' || statusLower === 'closed'
+              ? 'Approved'
+              : statusLower === 'rejected'
+                ? 'Rejected'
+                : 'Pending';
+          return {
+            ...row,
+            departmentApproval: String(row?.departmentApproval || '').trim() || fallback,
+            hrApproval: String(row?.hrApproval || '').trim() || fallback,
+            managerApproval: String(row?.managerApproval || '').trim() || fallback,
+          };
+        }));
         setLoanPageMeta(data?.meta || null);
       } catch (error) {
       } finally {
@@ -3783,11 +3811,44 @@ function App({ initialModuleId }) {
     if (activeModuleId !== 'loan-records') {
       return null;
     }
-    return (
+    const raw =
       loanPageRows.find((row) => String(row.id || '') === String(modalState.rowId || '')) ||
       loanRequestRows.find((row) => String(row.id || '') === String(modalState.rowId || '')) ||
-      null
-    );
+      null;
+    if (!raw) {
+      return null;
+    }
+    const statusLower = String(raw.status || '').trim().toLowerCase();
+    const fallback =
+      statusLower === 'approved' || statusLower === 'active' || statusLower === 'closed'
+        ? 'Approved'
+        : statusLower === 'rejected'
+          ? 'Rejected'
+          : 'Pending';
+    const departmentApproval = String(raw.departmentApproval || '').trim() || fallback;
+    const hrApproval = String(raw.hrApproval || '').trim() || fallback;
+    const managerApproval = String(raw.managerApproval || '').trim() || fallback;
+    const status =
+      departmentApproval === 'Rejected' || hrApproval === 'Rejected' || managerApproval === 'Rejected'
+        ? 'Rejected'
+        : departmentApproval !== 'Approved'
+          ? 'Pending Department'
+          : hrApproval !== 'Approved'
+            ? 'Pending HR'
+            : managerApproval !== 'Approved'
+              ? 'Pending Manager'
+              : statusLower === 'closed'
+                ? 'Closed'
+                : statusLower === 'active'
+                  ? 'Active'
+                  : 'Approved';
+    return {
+      ...raw,
+      departmentApproval,
+      hrApproval,
+      managerApproval,
+      status,
+    };
   }, [activeModuleId, loanPageRows, loanRequestRows, modalState.rowId]);
   useEffect(() => {
     if (activeModuleId !== 'leave-management' || modalState.mode !== 'form') {
@@ -6063,7 +6124,7 @@ function App({ initialModuleId }) {
         toApiUrl(`http://localhost:8000/api/modules/leave-management/${encodeURIComponent(nextRow.id)}`),
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: jsonAuthHeaders,
           body: JSON.stringify(nextRow),
         }
       );
@@ -6134,7 +6195,7 @@ function App({ initialModuleId }) {
         toApiUrl(`http://localhost:8000/api/modules/leave-management/${encodeURIComponent(nextRow.id)}`),
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: jsonAuthHeaders,
           body: JSON.stringify(nextRow),
         }
       );
@@ -6207,7 +6268,7 @@ function App({ initialModuleId }) {
         toApiUrl(`http://localhost:8000/api/modules/leave-management/${encodeURIComponent(nextRow.id)}`),
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: jsonAuthHeaders,
           body: JSON.stringify(nextRow),
         }
       );
@@ -6241,6 +6302,38 @@ function App({ initialModuleId }) {
         : 'Branch manager approved the leave request. Balance now takes effect.'
     );
   };
+
+  const findLoanRowForApproval = (loanId) => {
+    const id = String(loanId || '');
+    return (
+      loanPageRows.find((row) => String(row.id || '') === id) ||
+      (moduleRowsState['loan-records'] || []).find((row) => String(row.id || '') === id) ||
+      loanRequestRows.find((row) => String(row.id || '') === id) ||
+      null
+    );
+  };
+  const persistLoanApprovalRow = (loanId, persisted) => {
+    setLoanPageRows((prev) => {
+      const exists = prev.some((row) => String(row.id || '') === String(loanId || ''));
+      if (!exists) {
+        return [persisted, ...prev];
+      }
+      return prev.map((row) => (String(row.id || '') === String(loanId || '') ? persisted : row));
+    });
+    setModuleRowsState((prev) => ({
+      ...prev,
+      'loan-records': (() => {
+        const rows = prev['loan-records'] || [];
+        const exists = rows.some((row) => String(row.id || '') === String(loanId || ''));
+        if (!exists) {
+          return [persisted, ...rows];
+        }
+        return rows.map((row) => (String(row.id || '') === String(loanId || '') ? persisted : row));
+      })(),
+    }));
+    setLoanPageRefreshCounter((prev) => prev + 1);
+  };
+
   const getLoanApprovalInput = (loanId) => {
     const input = loanApprovalDrafts[loanId] || {};
     return {
@@ -6259,13 +6352,12 @@ function App({ initialModuleId }) {
       return;
     }
     const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const rows = moduleRowsState['loan-records'] || [];
-    const existingRow = rows.find((row) => String(row.id || '') === String(loanId || '')) || null;
+    const existingRow = findLoanRowForApproval(loanId);
     if (!existingRow) {
       showToast(`Loan request ${loanId} not found.`, 'error');
       return;
     }
-    if (String(existingRow.departmentApproval || 'Pending') !== 'Pending') {
+    if (String(existingRow.departmentApproval || 'Pending').trim() !== 'Pending') {
       showToast(`Loan request ${loanId} is already processed by department.`, 'error');
       return;
     }
@@ -6283,7 +6375,7 @@ function App({ initialModuleId }) {
     try {
       const response = await fetch(toApiUrl(`http://localhost:8000/api/modules/loan-records/${encodeURIComponent(nextRow.id)}`), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonAuthHeaders,
         body: JSON.stringify(nextRow),
       });
       if (!response.ok) {
@@ -6292,13 +6384,7 @@ function App({ initialModuleId }) {
       }
       const data = await response.json();
       const persisted = data.record || nextRow;
-      setModuleRowsState((prev) => ({
-        ...prev,
-        'loan-records': (prev['loan-records'] || []).map((row) =>
-          String(row.id || '') === String(loanId || '') ? persisted : row
-        ),
-      }));
-      setLoanPageRefreshCounter((prev) => prev + 1);
+      persistLoanApprovalRow(loanId, persisted);
     } catch (error) {
       showToast(`Error saving department decision for ${loanId}.`, 'error');
     } finally {
@@ -6328,8 +6414,7 @@ function App({ initialModuleId }) {
       return;
     }
     const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const rows = moduleRowsState['loan-records'] || [];
-    const existingRow = rows.find((row) => String(row.id || '') === String(loanId || '')) || null;
+    const existingRow = findLoanRowForApproval(loanId);
     if (!existingRow) {
       showToast(`Loan request ${loanId} not found.`, 'error');
       return;
@@ -6351,7 +6436,7 @@ function App({ initialModuleId }) {
     try {
       const response = await fetch(toApiUrl(`http://localhost:8000/api/modules/loan-records/${encodeURIComponent(nextRow.id)}`), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonAuthHeaders,
         body: JSON.stringify(nextRow),
       });
       if (!response.ok) {
@@ -6360,13 +6445,7 @@ function App({ initialModuleId }) {
       }
       const data = await response.json();
       const persisted = data.record || nextRow;
-      setModuleRowsState((prev) => ({
-        ...prev,
-        'loan-records': (prev['loan-records'] || []).map((row) =>
-          String(row.id || '') === String(loanId || '') ? persisted : row
-        ),
-      }));
-      setLoanPageRefreshCounter((prev) => prev + 1);
+      persistLoanApprovalRow(loanId, persisted);
     } catch (error) {
       showToast(`Error saving HR decision for ${loanId}.`, 'error');
     } finally {
@@ -6392,8 +6471,7 @@ function App({ initialModuleId }) {
       return;
     }
     const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const rows = moduleRowsState['loan-records'] || [];
-    const existingRow = rows.find((row) => String(row.id || '') === String(loanId || '')) || null;
+    const existingRow = findLoanRowForApproval(loanId);
     if (!existingRow) {
       showToast(`Loan request ${loanId} not found.`, 'error');
       return;
@@ -6418,7 +6496,7 @@ function App({ initialModuleId }) {
     try {
       const response = await fetch(toApiUrl(`http://localhost:8000/api/modules/loan-records/${encodeURIComponent(nextRow.id)}`), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonAuthHeaders,
         body: JSON.stringify(nextRow),
       });
       if (!response.ok) {
@@ -6427,13 +6505,7 @@ function App({ initialModuleId }) {
       }
       const data = await response.json();
       const persisted = data.record || nextRow;
-      setModuleRowsState((prev) => ({
-        ...prev,
-        'loan-records': (prev['loan-records'] || []).map((row) =>
-          String(row.id || '') === String(loanId || '') ? persisted : row
-        ),
-      }));
-      setLoanPageRefreshCounter((prev) => prev + 1);
+      persistLoanApprovalRow(loanId, persisted);
     } catch (error) {
       showToast(`Error saving manager decision for ${loanId}.`, 'error');
     } finally {
