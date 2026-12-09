@@ -6,6 +6,7 @@ const allModules = [
   'fingerprint',
   'leave-management',
   'payroll-management',
+  'summary-sheet',
   'documents-records',
   'reports-analytics',
   'auth-roles',
@@ -34,6 +35,7 @@ const packageDefaults = {
       'fingerprint',
       'leave-management',
       'payroll-management',
+      'summary-sheet',
       'documents-records',
       'reports-analytics',
       'monitoring-tracking',
@@ -77,7 +79,15 @@ function resolveRoleDefaultModules(role, defaultEmployeeModules = []) {
     return Array.isArray(defaultEmployeeModules) ? [...defaultEmployeeModules] : [];
   }
   if (normalizedRole === 'manager') {
-    return ['dashboard', 'employee-management', 'attendance-time', 'leave-management', 'monitoring-tracking', 'manual'];
+    return [
+      'dashboard',
+      'employee-management',
+      'attendance-time',
+      'loan-records',
+      'leave-management',
+      'monitoring-tracking',
+      'manual',
+    ];
   }
   if (normalizedRole === 'hr') {
     return [
@@ -86,7 +96,9 @@ function resolveRoleDefaultModules(role, defaultEmployeeModules = []) {
       'attendance-time',
       'loan-records',
       'leave-management',
+      'payroll-management',
       'reports-analytics',
+      'summary-sheet',
       'user-management',
       'manual',
     ];

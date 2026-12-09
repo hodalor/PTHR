@@ -237,18 +237,109 @@ async function computeMisconductSummary(db, { periodStart, periodEnd, employeeId
   );
 }
 
-function buildDeductionFields({ attendance, misconduct, napsaDeduction, nhimaDeduction, taxDeduction, otherDeduction, totalEarnings }) {
+function computeLoanInstallmentAmount(loan, employee = {}) {
+  const mode = String(loan?.salaryDeductionMode || loan?.deductionMode || 'fixed').trim().toLowerCase();
+  const value = Math.max(
+    0,
+    toNumberValue(loan?.salaryDeductionValue ?? loan?.deductionValue ?? loan?.monthlyInstallment)
+  );
+  const basicPay = Math.max(0, toNumberValue(employee.basicPay));
+  const grossPay =
+    basicPay +
+    toNumberValue(employee.monthlyBonuses) +
+    toNumberValue(employee.transportAllowance) +
+    toNumberValue(employee.housingAllowance) +
+    toNumberValue(employee.foodAllowance);
+  let amount = value;
+  if (mode === 'percent-basic' || mode === 'percent_of_basic') {
+    amount = (basicPay * value) / 100;
+  } else if (mode === 'percent-gross' || mode === 'percent_of_gross') {
+    amount = (grossPay * value) / 100;
+  }
+  const installment = Math.max(0, toNumberValue(loan?.monthlyInstallment));
+  if (!(amount > 0) && installment > 0) {
+    amount = installment;
+  }
+  const balance = Math.max(0, toNumberValue(loan?.balance ?? loan?.amount));
+  if (balance > 0) {
+    amount = Math.min(amount, balance);
+  }
+  return roundMoney(amount);
+}
+
+async function computeLoanDeductionSummary(db, { employeeIds = null, employees = [] } = {}) {
+  const query = {
+    status: { $in: ['Active', 'active', 'Approved', 'approved'] },
+  };
+  if (Array.isArray(employeeIds) && employeeIds.length > 0) {
+    query.employeeId = { $in: employeeIds.map((id) => new RegExp(`^${escapeRegex(id)}$`, 'i')) };
+  }
+  const loans = await db
+    .collection('loanRecords')
+    .find(query, {
+      projection: {
+        employeeId: 1,
+        employee: 1,
+        type: 1,
+        amount: 1,
+        balance: 1,
+        monthlyInstallment: 1,
+        salaryDeductionMode: 1,
+        salaryDeductionValue: 1,
+        status: 1,
+      },
+    })
+    .toArray();
+  const employeeById = new Map(
+    (Array.isArray(employees) ? employees : []).map((employee) => [String(employee.id || '').trim().toUpperCase(), employee])
+  );
+  const summary = new Map();
+  loans.forEach((loan) => {
+    const key = String(loan.employeeId || '').trim().toUpperCase();
+    if (!key) {
+      return;
+    }
+    const employee = employeeById.get(key) || {};
+    const amount = computeLoanInstallmentAmount(loan, employee);
+    if (!(amount > 0)) {
+      return;
+    }
+    const current = summary.get(key) || { total: 0, breakdown: [] };
+    current.total = roundMoney(current.total + amount);
+    current.breakdown.push({
+      label: String(loan.type || 'Loan').trim() || 'Loan',
+      amount,
+      loanId: String(loan.id || ''),
+    });
+    summary.set(key, current);
+  });
+  return summary;
+}
+
+function buildDeductionFields({
+  attendance,
+  misconduct,
+  napsaDeduction,
+  nhimaDeduction,
+  taxDeduction,
+  otherDeduction,
+  loanDeduction,
+  loanBreakdown,
+  totalEarnings,
+}) {
   const late = roundMoney(attendance.lateDeduction);
   const noClockIn = roundMoney(attendance.noClockInPenalty);
   const noClockOut = roundMoney(attendance.noClockOutPenalty);
   const absent = roundMoney(attendance.absentPenalty);
   const totalAttendancePenalty = roundMoney(late + noClockIn + noClockOut + absent);
   const misconductDeduction = roundMoney(misconduct?.total);
+  const resolvedLoanDeduction = roundMoney(loanDeduction);
   const totalDeductions = roundMoney(
     toNumberValue(napsaDeduction) +
       toNumberValue(nhimaDeduction) +
       toNumberValue(taxDeduction) +
       toNumberValue(otherDeduction) +
+      resolvedLoanDeduction +
       totalAttendancePenalty +
       misconductDeduction
   );
@@ -262,6 +353,8 @@ function buildDeductionFields({ attendance, misconduct, napsaDeduction, nhimaDed
     totalAttendancePenalty: totalAttendancePenalty.toFixed(2),
     misconductDeduction: misconductDeduction.toFixed(2),
     misconductBreakdown: Array.isArray(misconduct?.breakdown) ? misconduct.breakdown : [],
+    loanDeduction: resolvedLoanDeduction.toFixed(2),
+    loanBreakdown: Array.isArray(loanBreakdown) ? loanBreakdown : [],
     totalDeductions: totalDeductions.toFixed(2),
     netPayable: Math.max(0, roundMoney(toNumberValue(totalEarnings) - totalDeductions)).toFixed(2),
   };
@@ -272,6 +365,7 @@ function buildPayrollRecordForEmployee({
   period,
   attendance,
   misconduct,
+  loan = null,
   workingDays,
   statutoryRules,
   nowIso,
@@ -337,6 +431,8 @@ function buildPayrollRecordForEmployee({
       nhimaDeduction,
       taxDeduction,
       otherDeduction: resolvedOtherDeduction,
+      loanDeduction: loan?.total || 0,
+      loanBreakdown: loan?.breakdown || [],
       totalEarnings,
     }),
     status: String(existing?.status || 'Draft').trim() || 'Draft',
@@ -425,13 +521,17 @@ async function generatePayrollForTenantDb(db, options = {}) {
 
   const employees = await db.collection('employees').find({}).toArray();
   const activeEmployees = employees.filter(isEmployeeActiveForPayroll);
-  const [attendanceSummary, misconductSummary] = await Promise.all([
+  const [attendanceSummary, misconductSummary, loanSummary] = await Promise.all([
     computeAttendanceSummary(db, {
       periodStart: period.periodStart,
       periodEnd: period.periodEnd,
       employees: activeEmployees,
     }),
     computeMisconductSummary(db, { periodStart: period.periodStart, periodEnd: period.periodEnd }),
+    computeLoanDeductionSummary(db, {
+      employeeIds: activeEmployees.map((employee) => employee.id),
+      employees: activeEmployees,
+    }),
   ]);
 
   const workingDays = Math.max(1, Number(attendanceSettings.payrollWorkingDays) || 26);
@@ -469,6 +569,7 @@ async function generatePayrollForTenantDb(db, options = {}) {
       period,
       attendance: attendanceSummary.get(summaryKey) || emptyAttendanceSummary(),
       misconduct: misconductSummary.get(summaryKey) || null,
+      loan: loanSummary.get(summaryKey) || null,
       workingDays,
       statutoryRules,
       nowIso,
@@ -538,11 +639,16 @@ async function recalculateOpenPayrollForEmployee(db, { employeeId, date, compute
       continue;
     }
     const summaryKey = String(employee?.id || normalizedEmployeeId).toUpperCase();
-    const [attendanceSummary, misconductSummary] = await Promise.all([
+    const [attendanceSummary, misconductSummary, loanSummary] = await Promise.all([
       summaryFn(db, { ...period, employees: employee ? [employee] : [] }),
       computeMisconductSummary(db, { ...period, employeeIds: [normalizedEmployeeId] }),
+      computeLoanDeductionSummary(db, {
+        employeeIds: [normalizedEmployeeId],
+        employees: employee ? [employee] : [],
+      }),
     ]);
     const totalEarnings = toNumberValue(row.totalEarnings || row.grossPay || row.basicPay);
+    const loan = loanSummary.get(summaryKey) || null;
     const fields = buildDeductionFields({
       attendance: attendanceSummary.get(summaryKey) || emptyAttendanceSummary(),
       misconduct: misconductSummary.get(summaryKey) || null,
@@ -550,6 +656,8 @@ async function recalculateOpenPayrollForEmployee(db, { employeeId, date, compute
       nhimaDeduction: row.nhimaDeduction,
       taxDeduction: row.taxDeduction,
       otherDeduction: row.otherDeduction,
+      loanDeduction: loan?.total || 0,
+      loanBreakdown: loan?.breakdown || [],
       totalEarnings,
     });
     await db.collection('payrollRecords').updateOne(
@@ -596,4 +704,6 @@ module.exports = {
   runPayrollAutoGenerateForAllTenants,
   isLockedPayrollStatus,
   buildDeductionFields,
+  computeLoanDeductionSummary,
+  computeLoanInstallmentAmount,
 };

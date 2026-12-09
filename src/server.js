@@ -450,25 +450,61 @@ function normalizeLoanApprovalStage(value, fallback = 'Pending') {
 
 function deriveLoanWorkflowStatus({ departmentApproval, hrApproval, managerApproval, status }) {
   const department = normalizeLoanApprovalStage(departmentApproval);
-  const hr = normalizeLoanApprovalStage(hrApproval);
   const manager = normalizeLoanApprovalStage(managerApproval);
+  const hr = normalizeLoanApprovalStage(hrApproval);
   const statusLower = String(status || '').trim().toLowerCase();
-  if (statusLower === 'closed' || statusLower === 'active') {
-    return statusLower === 'closed' ? 'Closed' : 'Active';
+  if (statusLower === 'closed') {
+    return 'Closed';
   }
-  if (department === 'Rejected' || hr === 'Rejected' || manager === 'Rejected' || statusLower === 'rejected') {
+  if (statusLower === 'active') {
+    return 'Active';
+  }
+  if (department === 'Rejected' || manager === 'Rejected' || hr === 'Rejected' || statusLower === 'rejected') {
     return 'Rejected';
   }
+  // Graded flow: Department → Manager → HR → Active
   if (department !== 'Approved') {
     return 'Pending Department';
-  }
-  if (hr !== 'Approved') {
-    return 'Pending HR';
   }
   if (manager !== 'Approved') {
     return 'Pending Manager';
   }
-  return statusLower === 'approved' || statusLower === 'active' ? String(status || 'Approved') : 'Approved';
+  if (hr !== 'Approved') {
+    return 'Pending HR';
+  }
+  return 'Active';
+}
+
+const loanStageRoles = {
+  department: new Set(['manager', 'admin', 'tenant-admin', 'superadmin']),
+  manager: new Set(['manager', 'admin', 'tenant-admin', 'superadmin']),
+  hr: new Set(['hr', 'admin', 'tenant-admin', 'superadmin']),
+};
+
+function canRoleActOnLoanStage(role, stage) {
+  const normalizedRole = String(role || '').trim().toLowerCase();
+  if (!normalizedRole || normalizedRole === 'employee') {
+    return false;
+  }
+  if (normalizedRole === 'admin' || normalizedRole === 'tenant-admin' || normalizedRole === 'superadmin') {
+    return true;
+  }
+  return loanStageRoles[stage]?.has(normalizedRole) || false;
+}
+
+function detectLoanApprovalStageChange(existingRecord, nextRecord) {
+  const before = normalizeLoanApprovalRecord(existingRecord);
+  const after = normalizeLoanApprovalRecord(nextRecord);
+  if (before.departmentApproval !== after.departmentApproval) {
+    return 'department';
+  }
+  if (before.managerApproval !== after.managerApproval) {
+    return 'manager';
+  }
+  if (before.hrApproval !== after.hrApproval) {
+    return 'hr';
+  }
+  return '';
 }
 
 function normalizeLoanApprovalRecord(record) {
@@ -535,13 +571,13 @@ function getLoanListView(records, query = {}, authUser = null) {
       return false;
     });
   }
-  if (viewTab === 'hr') {
+  if (viewTab === 'manager') {
     scopedRows = scopedRows.filter((row) => String(row?.departmentApproval || '').trim() === 'Approved');
-  } else if (viewTab === 'manager') {
+  } else if (viewTab === 'hr') {
     scopedRows = scopedRows.filter(
       (row) =>
         String(row?.departmentApproval || '').trim() === 'Approved' &&
-        String(row?.hrApproval || '').trim() === 'Approved'
+        String(row?.managerApproval || '').trim() === 'Approved'
     );
   }
 
@@ -4608,6 +4644,125 @@ app.get('/api/dashboard/summary', requireAuthenticatedTenantContext, async (req,
   }
 });
 
+app.get('/api/summary-sheet', requireAuthenticatedTenantContext, async (req, res) => {
+  try {
+    const role = String(req.authUser?.role || '').trim().toLowerCase();
+    if (role === 'employee') {
+      res.status(403).json({ error: 'Employees cannot open the company summary sheet.' });
+      return;
+    }
+    const monthFrom = String(req.query.monthFrom || '').trim().slice(0, 7);
+    const monthTo = String(req.query.monthTo || monthFrom).trim().slice(0, 7);
+    const departmentFilter = String(req.query.department || 'All').trim();
+    const search = String(req.query.search || '').trim().toLowerCase();
+    if (!/^\d{4}-\d{2}$/.test(monthFrom) || !/^\d{4}-\d{2}$/.test(monthTo)) {
+      res.status(400).json({ error: 'Select a valid month range.' });
+      return;
+    }
+    const from = monthFrom <= monthTo ? monthFrom : monthTo;
+    const to = monthFrom <= monthTo ? monthTo : monthFrom;
+    const [employees, payrollRows] = await Promise.all([
+      req.db.collection('employees').find({}, { projection: { id: 1, fullName: 1, department: 1, position: 1 } }).toArray(),
+      req.db
+        .collection('payrollRecords')
+        .find({
+          $or: [
+            { payrollMonth: { $gte: from, $lte: to } },
+            { month: { $gte: from, $lte: to } },
+          ],
+        })
+        .toArray(),
+    ]);
+    const employeeById = new Map(
+      employees.map((employee) => [String(employee.id || '').trim().toUpperCase(), employee])
+    );
+    const departments = [
+      ...new Set(employees.map((employee) => String(employee.department || '').trim()).filter(Boolean)),
+    ].sort((a, b) => a.localeCompare(b));
+    const rows = payrollRows
+      .map((row) => {
+        const employee = employeeById.get(String(row.employeeId || '').trim().toUpperCase()) || null;
+        const month = String(row.payrollMonth || row.month || '').slice(0, 7);
+        return {
+          id: row.id,
+          employeeId: row.employeeId || employee?.id || '',
+          employee: row.employee || employee?.fullName || '',
+          department: row.department || employee?.department || '',
+          position: employee?.position || '',
+          month: month || String(row.month || ''),
+          basicPay: toNumberValue(row.basicPay),
+          monthlyBonuses: toNumberValue(row.monthlyBonuses),
+          transportAllowance: toNumberValue(row.transportAllowance),
+          housingAllowance: toNumberValue(row.housingAllowance),
+          foodAllowance: toNumberValue(row.foodAllowance),
+          overtimeEarnings: toNumberValue(row.overtimeEarnings),
+          totalEarnings: toNumberValue(row.totalEarnings || row.grossPay),
+          napsaDeduction: toNumberValue(row.napsaDeduction),
+          nhimaDeduction: toNumberValue(row.nhimaDeduction),
+          taxDeduction: toNumberValue(row.taxDeduction),
+          loanDeduction: toNumberValue(row.loanDeduction),
+          lateDeduction: toNumberValue(row.lateDeduction),
+          noClockInPenalty: toNumberValue(row.noClockInPenalty),
+          noClockOutPenalty: toNumberValue(row.noClockOutPenalty),
+          absentPenalty: toNumberValue(row.absentPenalty),
+          misconductDeduction: toNumberValue(row.misconductDeduction),
+          otherDeduction: toNumberValue(row.otherDeduction),
+          totalDeductions: toNumberValue(row.totalDeductions),
+          netPayable: toNumberValue(row.netPayable),
+          status: row.status || '',
+        };
+      })
+      .filter((row) => {
+        const monthKey = String(row.month || '').slice(0, 7);
+        if (monthKey && (monthKey < from || monthKey > to)) {
+          return false;
+        }
+        if (departmentFilter !== 'All' && String(row.department || '') !== departmentFilter) {
+          return false;
+        }
+        if (!search) {
+          return true;
+        }
+        return (
+          String(row.employee || '').toLowerCase().includes(search) ||
+          String(row.employeeId || '').toLowerCase().includes(search) ||
+          String(row.department || '').toLowerCase().includes(search)
+        );
+      })
+      .sort((left, right) => {
+        const monthCompare = String(left.month || '').localeCompare(String(right.month || ''));
+        if (monthCompare !== 0) {
+          return monthCompare;
+        }
+        return String(left.employee || '').localeCompare(String(right.employee || ''));
+      });
+    const summary = rows.reduce(
+      (acc, row) => {
+        acc.totalEarnings += toNumberValue(row.totalEarnings);
+        acc.totalDeductions += toNumberValue(row.totalDeductions);
+        acc.totalNet += toNumberValue(row.netPayable);
+        acc.totalLoans += toNumberValue(row.loanDeduction);
+        return acc;
+      },
+      { totalEarnings: 0, totalDeductions: 0, totalNet: 0, totalLoans: 0 }
+    );
+    const employeeCount = new Set(rows.map((row) => String(row.employeeId || row.employee || '').trim()).filter(Boolean)).size;
+    res.json({
+      rows,
+      departments,
+      summary: {
+        employeeCount,
+        totalEarnings: Math.round(summary.totalEarnings * 100) / 100,
+        totalDeductions: Math.round(summary.totalDeductions * 100) / 100,
+        totalNet: Math.round(summary.totalNet * 100) / 100,
+        totalLoans: Math.round(summary.totalLoans * 100) / 100,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to load summary sheet' });
+  }
+});
+
 app.post('/api/payroll/auto-generate', requireAuthenticatedTenantContext, async (req, res) => {
   try {
     const authUser = req.authUser;
@@ -5525,7 +5680,34 @@ app.put('/api/modules/:moduleId/:recordId', async (req, res) => {
       mergedRequest = prepared.record;
     }
     if (moduleId === 'loan-records') {
-      mergedRequest = normalizeLoanApprovalRecord(mergedRequest);
+      const stageChanged = detectLoanApprovalStageChange(existingRecord, mergedRequest);
+      if (stageChanged && !canRoleActOnLoanStage(req.authUser?.role, stageChanged)) {
+        res.status(403).json({
+          error: `Your role cannot approve at the ${stageChanged} stage. Assign a Manager for Department/Manager stages or HR for the HR stage.`,
+        });
+        return;
+      }
+      const existingStatus = String(existingRecord?.status || '').trim().toLowerCase();
+      const requestedStatus = String(mergedRequest?.status || '').trim().toLowerCase();
+      // Keep Active/Closed when already fully approved, unless explicitly closing/reopening.
+      if (
+        (existingStatus === 'active' || existingStatus === 'approved') &&
+        requestedStatus !== 'closed' &&
+        requestedStatus !== 'rejected'
+      ) {
+        const normalizedStages = normalizeLoanApprovalRecord(mergedRequest);
+        if (
+          normalizedStages.departmentApproval === 'Approved' &&
+          normalizedStages.managerApproval === 'Approved' &&
+          normalizedStages.hrApproval === 'Approved'
+        ) {
+          mergedRequest = { ...mergedRequest, ...normalizedStages, status: requestedStatus === 'active' || existingStatus === 'active' ? 'Active' : 'Active' };
+        } else {
+          mergedRequest = normalizeLoanApprovalRecord(mergedRequest);
+        }
+      } else {
+        mergedRequest = normalizeLoanApprovalRecord(mergedRequest);
+      }
     }
     const normalized =
       moduleId === 'attendance-time'
