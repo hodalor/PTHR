@@ -132,9 +132,70 @@ export default function SummarySheetPage({
 
   const exportHeaders = DEFAULT_EXPORT_FIELDS.filter((field) => selectedFields[field.key]);
 
+  const downloadCsvLocal = (fileName, headers, exportRows) => {
+    const escape = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const lines = [headers.map((header) => escape(header.label)).join(',')];
+    exportRows.forEach((row) => {
+      lines.push(headers.map((header) => escape(row[header.key])).join(','));
+    });
+    const blob = new Blob([`\uFEFF${lines.join('\n')}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName || 'summary-sheet.csv';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
+  };
+
+  const downloadPdfLocal = (title, headers, exportRows) => {
+    const safeCell = (value) =>
+      String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+    const tableHead = headers.map((header) => `<th>${safeCell(header.label)}</th>`).join('');
+    const tableRows = exportRows
+      .map((row) => `<tr>${headers.map((header) => `<td>${safeCell(row[header.key])}</td>`).join('')}</tr>`)
+      .join('');
+    const printWindow = window.open('', '_blank', 'noopener,noreferrer');
+    if (!printWindow) {
+      return false;
+    }
+    printWindow.document.write(
+      `<html><head><title>${safeCell(title)}</title><style>
+        @page{size:A4 landscape;margin:10mm}
+        body{font-family:Segoe UI,Arial,sans-serif;padding:12px;color:#1b2533}
+        h2{margin:0 0 12px;font-size:16px}
+        table{border-collapse:collapse;width:100%;min-width:720px}
+        th,td{border:1px solid #d5dff2;padding:6px 8px;font-size:11px;text-align:left;white-space:nowrap}
+        th{background:#eef4ff;font-weight:700}
+      </style></head><body><h2>${safeCell(
+        title
+      )}</h2><table><thead><tr>${tableHead}</tr></thead><tbody>${tableRows}</tbody></table></body></html>`
+    );
+    printWindow.document.close();
+    printWindow.focus();
+    window.setTimeout(() => {
+      try {
+        printWindow.print();
+      } catch (error) {
+        // ignore
+      }
+    }, 250);
+    return true;
+  };
+
   const handleExport = () => {
     if (!exportHeaders.length) {
       showToast?.('Select at least one field to export.', 'error');
+      return;
+    }
+    if (!filteredRows.length) {
+      showToast?.('No rows to export for the current filters.', 'error');
       return;
     }
     const headers = exportHeaders.map((field) => ({ key: field.key, label: field.label }));
@@ -146,10 +207,21 @@ export default function SummarySheetPage({
       return next;
     });
     const title = `Payroll Summary ${monthFrom} to ${monthTo}`;
+    let ok = false;
     if (exportFormat === 'pdf') {
-      downloadPdf?.(title, headers, exportRows);
+      ok = downloadPdf?.(title, headers, exportRows);
+      if (!ok) {
+        ok = downloadPdfLocal(title, headers, exportRows);
+      }
     } else {
-      downloadCsv?.(`summary-sheet-${monthFrom}-${monthTo}.csv`, headers, exportRows);
+      ok = downloadCsv?.(`summary-sheet-${monthFrom}-${monthTo}.csv`, headers, exportRows);
+      if (!ok) {
+        ok = downloadCsvLocal(`summary-sheet-${monthFrom}-${monthTo}.csv`, headers, exportRows);
+      }
+    }
+    if (!ok) {
+      showToast?.('Export was blocked by the browser. Allow pop-ups for this site and try again.', 'error');
+      return;
     }
     setExportOpen(false);
     showToast?.(`Exported ${exportRows.length} row(s) as ${exportFormat.toUpperCase()}.`, 'success');
@@ -166,7 +238,17 @@ export default function SummarySheetPage({
           <button type="button" className="neutral-btn" onClick={() => void loadSummary()} disabled={loading}>
             {loading ? 'Refreshing...' : 'Refresh'}
           </button>
-          <button type="button" className="primary-btn" onClick={() => setExportOpen(true)} disabled={!filteredRows.length}>
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() => {
+              if (!filteredRows.length) {
+                showToast?.('No rows to export for the current filters.', 'error');
+                return;
+              }
+              setExportOpen(true);
+            }}
+          >
             Export
           </button>
         </div>

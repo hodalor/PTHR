@@ -2935,6 +2935,11 @@ tbody tr:hover {
   margin-bottom: 12px;
 }
 
+.payslip-print-root {
+  overflow: visible;
+  width: 100%;
+}
+
 .payslip-document {
   --payslip-primary: #0f4ca3;
   --payslip-secondary: #21aa9c;
@@ -2944,6 +2949,7 @@ tbody tr:hover {
   --payslip-band: #f2f4f7;
   max-width: 860px;
   margin: 0 auto 24px;
+  overflow: visible;
   padding: 32px 36px 28px;
   border: 1px solid var(--payslip-line);
   border-radius: 6px;
@@ -3101,20 +3107,30 @@ tbody tr:hover {
   gap: 16px;
   align-items: start;
   margin-bottom: 16px;
+  overflow: visible;
+  width: 100%;
+}
+
+.payslip-tables > * {
+  min-width: 0;
+  overflow: visible;
 }
 
 .payslip-table {
   width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
+  overflow: visible;
 }
 
 .payslip-table th,
 .payslip-table td {
-  padding: 7px 10px;
+  padding: 7px 8px;
   text-align: left;
   border-bottom: 1px solid var(--payslip-line);
-  overflow-wrap: anywhere;
+  overflow: visible;
+  vertical-align: top;
+  color: var(--payslip-ink);
 }
 
 .payslip-table th {
@@ -3128,7 +3144,16 @@ tbody tr:hover {
 
 .payslip-table th:first-child,
 .payslip-table td:first-child {
-  width: 46%;
+  width: 38%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.payslip-table th:nth-child(2),
+.payslip-table td:nth-child(2),
+.payslip-table th:nth-child(3),
+.payslip-table td:nth-child(3) {
+  width: 31%;
 }
 
 .payslip-table .payslip-total-row td {
@@ -3147,6 +3172,8 @@ tbody tr:hover {
   text-align: right !important;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: visible;
+  color: var(--payslip-ink);
 }
 
 .payslip-muted {
@@ -3310,11 +3337,42 @@ tbody tr:hover {
     padding: 0 !important;
     border: none !important;
     border-radius: 0 !important;
-    font-size: 11.5px;
+    font-size: 10.5px;
+    overflow: visible !important;
+  }
+
+  .payslip-tables {
+    overflow: visible !important;
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+
+  .payslip-table {
+    overflow: visible !important;
+  }
+
+  .payslip-table th,
+  .payslip-table td {
+    overflow: visible !important;
+    color: var(--payslip-ink, #1b2533) !important;
+  }
+
+  .payslip-table th {
+    color: #fff !important;
   }
 
   .payslip-table thead {
     display: table-header-group;
+  }
+
+  .payslip-num {
+    overflow: visible !important;
+    white-space: nowrap !important;
+    color: var(--payslip-ink, #1b2533) !important;
+  }
+
+  .payslip-num.payslip-muted {
+    color: var(--payslip-muted, #667085) !important;
   }
 
 }

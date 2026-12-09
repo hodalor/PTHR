@@ -4924,23 +4924,28 @@ function App({ initialModuleId }) {
   }, [activeModuleId, attendancePenaltyPageRows, attendanceViewTab]);
   const downloadCsv = (fileName, headers, rowsToExport) => {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
-      return;
+      return false;
     }
     const escape = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
     const lines = [headers.map((header) => escape(header.label)).join(',')];
     rowsToExport.forEach((row) => {
       lines.push(headers.map((header) => escape(row[header.key])).join(','));
     });
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([`\uFEFF${lines.join('\n')}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = fileName;
+    link.href = url;
+    link.download = fileName || 'export.csv';
+    link.style.display = 'none';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(link.href);
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
   };
   const downloadPdf = (title, headers, rowsToExport) => {
     if (typeof window === 'undefined') {
-      return;
+      return false;
     }
     const safeCell = (value) =>
       String(value ?? '')
@@ -4951,18 +4956,33 @@ function App({ initialModuleId }) {
     const tableRows = rowsToExport
       .map((row) => `<tr>${headers.map((header) => `<td>${safeCell(row[header.key])}</td>`).join('')}</tr>`)
       .join('');
-    const printWindow = window.open('', '_blank');
+    const printWindow = window.open('', '_blank', 'noopener,noreferrer');
     if (!printWindow) {
-      return;
+      return false;
     }
     printWindow.document.write(
-      `<html><head><title>${safeCell(title)}</title><style>body{font-family:Segoe UI,Arial,sans-serif;padding:16px}h2{margin:0 0 12px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #d5dff2;padding:8px;font-size:12px;text-align:left}</style></head><body><h2>${safeCell(
+      `<html><head><title>${safeCell(title)}</title><style>
+        @page{size:A4 landscape;margin:10mm}
+        body{font-family:Segoe UI,Arial,sans-serif;padding:12px;color:#1b2533}
+        h2{margin:0 0 12px;font-size:16px}
+        .wrap{overflow:auto}
+        table{border-collapse:collapse;width:100%;min-width:720px}
+        th,td{border:1px solid #d5dff2;padding:6px 8px;font-size:11px;text-align:left;white-space:nowrap}
+        th{background:#eef4ff;font-weight:700}
+      </style></head><body><h2>${safeCell(
         title
-      )}</h2><table><thead><tr>${tableHead}</tr></thead><tbody>${tableRows}</tbody></table></body></html>`
+      )}</h2><div class="wrap"><table><thead><tr>${tableHead}</tr></thead><tbody>${tableRows}</tbody></table></div></body></html>`
     );
     printWindow.document.close();
     printWindow.focus();
-    printWindow.print();
+    window.setTimeout(() => {
+      try {
+        printWindow.print();
+      } catch (error) {
+        // ignore
+      }
+    }, 250);
+    return true;
   };
   const exportAttendanceClockCsv = useCallback(() => {
     const headers = [
