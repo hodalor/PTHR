@@ -15,7 +15,8 @@ const DEDUCTION_LINES = [
   { key: 'napsaDeduction', label: 'Pension Scheme', always: true },
   { key: 'nhimaDeduction', label: 'Health Insurance', always: true },
   { key: 'taxDeduction', label: 'PAYE / Income Tax', always: true },
-  { key: 'otherDeduction', label: 'Other Deductions / Loans' },
+  { key: 'loanDeduction', label: 'Loan Deduction' },
+  { key: 'otherDeduction', label: 'Other Deductions' },
   { key: 'lateDeduction', label: 'Late Deduction' },
   { key: 'noClockInPenalty', label: 'No Clock-In Penalty' },
   { key: 'noClockOutPenalty', label: 'No Clock-Out Penalty' },
@@ -125,6 +126,16 @@ export const buildDeductionsBreakdown = (payrollRow) => {
     });
   } else if (misconductTotal > 0) {
     rows.push({ key: 'misconductDeduction', label: 'Misconduct Deductions', value: misconductTotal });
+  }
+  const loanLines = parseMisconductBreakdown(payrollRow?.loanBreakdown);
+  if (loanLines.length > 0) {
+    const loanRow = rows.find((row) => row.key === 'loanDeduction');
+    if (loanRow) {
+      loanRow.label =
+        loanLines.length === 1
+          ? `Loan Deduction (${loanLines[0].label || 'Loan'})`
+          : `Loan Deduction (${loanLines.length} loans)`;
+    }
   }
   const partsSum = roundMoney(rows.reduce((sum, row) => sum + row.value, 0));
   const storedTotal = roundMoney(payrollRow?.totalDeductions);

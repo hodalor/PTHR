@@ -20,6 +20,15 @@ import { filterEmployeesBySearch, findExactEmployeeBySearch, resolveEmployeeKey 
 import SidebarNav from './app/SidebarNav';
 import LeaveApprovalPanel from './modules/leave/LeaveApprovalPanel';
 import LoanApprovalPanel from './modules/loan/LoanApprovalPanel';
+import {
+  canRoleAccessLoanStage,
+  computeLoanSalaryDeduction,
+  deriveLoanWorkflowStatus,
+  getLoanTabsForRole,
+  normalizeLoanApprovalRecord,
+  normalizeLoanStage,
+} from './modules/loan/loanWorkflow';
+import SummarySheetPage from './pages/SummarySheetPage';
 import MisconductRulesEditor from './modules/misconduct/MisconductRulesEditor';
 import { toNumberValue } from './utils/number';
 import { useModuleAdapter } from './modules/adapters/useModuleAdapter';
@@ -141,8 +150,8 @@ const allModuleLabelMap = allModuleOptions.reduce((accumulator, option) => {
 const defaultEmployeePortalModules = ['dashboard', 'attendance-time', 'loan-records', 'leave-management', 'monitoring-tracking', 'manual'];
 const roleModulePresets = {
   employee: defaultEmployeePortalModules,
-  manager: ['dashboard', 'employee-management', 'attendance-time', 'leave-management', 'monitoring-tracking', 'manual'],
-  hr: ['dashboard', 'employee-management', 'attendance-time', 'loan-records', 'leave-management', 'reports-analytics', 'user-management', 'manual'],
+  manager: ['dashboard', 'employee-management', 'attendance-time', 'loan-records', 'leave-management', 'monitoring-tracking', 'manual'],
+  hr: ['dashboard', 'employee-management', 'attendance-time', 'loan-records', 'leave-management', 'payroll-management', 'summary-sheet', 'reports-analytics', 'user-management', 'manual'],
   admin: allModuleOptions.map((option) => option.value).filter((value) => value !== 'tenant-management'),
 };
 const inactiveEmployeeStatusValues = new Set(['inactive', 'stopped', 'stoped', 'fired', 'resigned', 'terminated']);
@@ -1550,7 +1559,9 @@ function App({ initialModuleId }) {
       isSettingsPage ||
       activeModuleId === 'monitoring-tracking' ||
       activeModuleId === 'user-management' ||
-      activeModuleId === 'tenant-management'
+      activeModuleId === 'tenant-management' ||
+      activeModuleId === 'summary-sheet' ||
+      activeModuleId === 'dashboard'
     ) {
       return;
     }
@@ -3460,18 +3471,12 @@ function App({ initialModuleId }) {
             : statusLower === 'rejected'
               ? 'Rejected'
               : 'Pending');
-        const normalizedStatus =
-          statusLower === 'closed'
-            ? 'Closed'
-            : departmentApproval === 'Rejected' || hrApproval === 'Rejected' || managerApproval === 'Rejected'
-              ? 'Rejected'
-              : departmentApproval === 'Pending'
-                ? 'Pending Department'
-                : hrApproval === 'Pending'
-                  ? 'Pending HR'
-                  : managerApproval === 'Pending'
-                    ? 'Pending Manager'
-                    : 'Approved';
+        const normalizedStatus = deriveLoanWorkflowStatus({
+          departmentApproval,
+          managerApproval,
+          hrApproval,
+          status: loanRow.status,
+        });
         const resolvedEmployeeId = resolveEmployeeKey(employeeBaseRows, loanRow.employeeId, loanRow.employee);
         return {
           ...loanRow,
@@ -3815,40 +3820,7 @@ function App({ initialModuleId }) {
       loanPageRows.find((row) => String(row.id || '') === String(modalState.rowId || '')) ||
       loanRequestRows.find((row) => String(row.id || '') === String(modalState.rowId || '')) ||
       null;
-    if (!raw) {
-      return null;
-    }
-    const statusLower = String(raw.status || '').trim().toLowerCase();
-    const fallback =
-      statusLower === 'approved' || statusLower === 'active' || statusLower === 'closed'
-        ? 'Approved'
-        : statusLower === 'rejected'
-          ? 'Rejected'
-          : 'Pending';
-    const departmentApproval = String(raw.departmentApproval || '').trim() || fallback;
-    const hrApproval = String(raw.hrApproval || '').trim() || fallback;
-    const managerApproval = String(raw.managerApproval || '').trim() || fallback;
-    const status =
-      departmentApproval === 'Rejected' || hrApproval === 'Rejected' || managerApproval === 'Rejected'
-        ? 'Rejected'
-        : departmentApproval !== 'Approved'
-          ? 'Pending Department'
-          : hrApproval !== 'Approved'
-            ? 'Pending HR'
-            : managerApproval !== 'Approved'
-              ? 'Pending Manager'
-              : statusLower === 'closed'
-                ? 'Closed'
-                : statusLower === 'active'
-                  ? 'Active'
-                  : 'Approved';
-    return {
-      ...raw,
-      departmentApproval,
-      hrApproval,
-      managerApproval,
-      status,
-    };
+    return raw ? normalizeLoanApprovalRecord(raw) : null;
   }, [activeModuleId, loanPageRows, loanRequestRows, modalState.rowId]);
   useEffect(() => {
     if (activeModuleId !== 'leave-management' || modalState.mode !== 'form') {
@@ -5404,6 +5376,7 @@ function App({ initialModuleId }) {
     activeModuleId !== 'dashboard' &&
     activeModuleId !== 'leave-management' &&
     activeModuleId !== 'loan-records' &&
+    activeModuleId !== 'summary-sheet' &&
     activeModuleId !== 'monitoring-tracking' &&
     activeModuleId !== 'user-management' &&
     activeModuleId !== 'tenant-management' &&
@@ -5537,18 +5510,12 @@ function App({ initialModuleId }) {
     }
     return items;
   }, [currentUser]);
-  const loanSubmenuItems = useMemo(() => {
-    const items = [
-      { key: 'requests', label: 'Loan Requests' },
-      { key: 'department', label: 'Department Approval' },
-      { key: 'hr', label: 'HR Approval' },
-      { key: 'manager', label: 'Manager Approval' },
-    ];
-    if (!currentUser || currentUser.role === 'employee') {
-      return items.filter((item) => item.key === 'requests');
+  const loanSubmenuItems = useMemo(() => getLoanTabsForRole(currentUser?.role), [currentUser]);
+  useEffect(() => {
+    if (!loanSubmenuItems.some((item) => item.key === loanViewTab)) {
+      setLoanViewTab(loanSubmenuItems[0]?.key || 'requests');
     }
-    return items;
-  }, [currentUser]);
+  }, [loanSubmenuItems, loanViewTab]);
   const showToast = (message, type = 'info') => {
     const toastId = `TST-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     setToasts((prev) => [...prev, { id: toastId, message, type }]);
@@ -6337,7 +6304,7 @@ function App({ initialModuleId }) {
   const getLoanApprovalInput = (loanId) => {
     const input = loanApprovalDrafts[loanId] || {};
     return {
-      actorName: String(input.actorName || appSettings.penaltyActorUsername || '').trim(),
+      actorName: String(input.actorName || currentUser?.fullName || appSettings.penaltyActorUsername || '').trim(),
       comment: String(input.comment || '').trim(),
     };
   };
@@ -6351,13 +6318,17 @@ function App({ initialModuleId }) {
       showToast('Actor name and comment are required before approval.', 'error');
       return;
     }
+    if (!canRoleAccessLoanStage(currentUser?.role, 'department')) {
+      showToast('Only Managers or Admins can approve at the Department stage.', 'error');
+      return;
+    }
     const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const existingRow = findLoanRowForApproval(loanId);
-    if (!existingRow) {
+    const existingRow = normalizeLoanApprovalRecord(findLoanRowForApproval(loanId) || {});
+    if (!existingRow?.id) {
       showToast(`Loan request ${loanId} not found.`, 'error');
       return;
     }
-    if (String(existingRow.departmentApproval || 'Pending').trim() !== 'Pending') {
+    if (normalizeLoanStage(existingRow.departmentApproval) !== 'Pending') {
       showToast(`Loan request ${loanId} is already processed by department.`, 'error');
       return;
     }
@@ -6367,9 +6338,9 @@ function App({ initialModuleId }) {
       departmentApprover: input.actorName,
       departmentComment: input.comment,
       departmentApprovedOn: `${getTodayIsoDate()} ${getCurrentClockValue()}`,
-      hrApproval: normalizedDecision === 'Rejected' ? 'Rejected' : existingRow.hrApproval || 'Pending',
       managerApproval: normalizedDecision === 'Rejected' ? 'Rejected' : existingRow.managerApproval || 'Pending',
-      status: normalizedDecision === 'Rejected' ? 'Rejected' : 'Pending HR',
+      hrApproval: normalizedDecision === 'Rejected' ? 'Rejected' : existingRow.hrApproval || 'Pending',
+      status: normalizedDecision === 'Rejected' ? 'Rejected' : 'Pending Manager',
     };
     setLoanApprovalSavingId(loanId);
     try {
@@ -6379,12 +6350,12 @@ function App({ initialModuleId }) {
         body: JSON.stringify(nextRow),
       });
       if (!response.ok) {
-        showToast(`Failed to save department decision for ${loanId}.`, 'error');
+        const data = await response.json().catch(() => null);
+        showToast(data?.error || `Failed to save department decision for ${loanId}.`, 'error');
         return;
       }
       const data = await response.json();
-      const persisted = data.record || nextRow;
-      persistLoanApprovalRow(loanId, persisted);
+      persistLoanApprovalRow(loanId, data.record || nextRow);
     } catch (error) {
       showToast(`Error saving department decision for ${loanId}.`, 'error');
     } finally {
@@ -6400,64 +6371,7 @@ function App({ initialModuleId }) {
     setLoanActionMessage(
       normalizedDecision === 'Rejected'
         ? 'Department approval rejected the loan request.'
-        : 'Department approval completed. Request moved to HR.'
-    );
-  };
-  const handleHrLoanDecision = async (loanId, decision) => {
-    if (!loanId) {
-      return;
-    }
-    const input = getLoanApprovalInput(loanId);
-    if (!input.actorName || !input.comment) {
-      setLoanActionMessage('Actor name and comment are required before approval.');
-      showToast('Actor name and comment are required before approval.', 'error');
-      return;
-    }
-    const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const existingRow = findLoanRowForApproval(loanId);
-    if (!existingRow) {
-      showToast(`Loan request ${loanId} not found.`, 'error');
-      return;
-    }
-    if (String(existingRow.departmentApproval || '') !== 'Approved' || String(existingRow.hrApproval || 'Pending') !== 'Pending') {
-      showToast(`Loan request ${loanId} is not ready for HR decision.`, 'error');
-      return;
-    }
-    const nextRow = {
-      ...existingRow,
-      hrApproval: normalizedDecision,
-      hrApprover: input.actorName,
-      hrComment: input.comment,
-      hrApprovedOn: `${getTodayIsoDate()} ${getCurrentClockValue()}`,
-      managerApproval: normalizedDecision === 'Rejected' ? 'Rejected' : existingRow.managerApproval || 'Pending',
-      status: normalizedDecision === 'Rejected' ? 'Rejected' : 'Pending Manager',
-    };
-    setLoanApprovalSavingId(loanId);
-    try {
-      const response = await fetch(toApiUrl(`http://localhost:8000/api/modules/loan-records/${encodeURIComponent(nextRow.id)}`), {
-        method: 'PUT',
-        headers: jsonAuthHeaders,
-        body: JSON.stringify(nextRow),
-      });
-      if (!response.ok) {
-        showToast(`Failed to save HR decision for ${loanId}.`, 'error');
-        return;
-      }
-      const data = await response.json();
-      const persisted = data.record || nextRow;
-      persistLoanApprovalRow(loanId, persisted);
-    } catch (error) {
-      showToast(`Error saving HR decision for ${loanId}.`, 'error');
-    } finally {
-      setLoanApprovalSavingId(null);
-    }
-    setLoanApprovalDrafts((prev) => ({ ...prev, [loanId]: { actorName: input.actorName, comment: '' } }));
-    showToast(
-      normalizedDecision === 'Rejected' ? `HR rejected loan request ${loanId}.` : `HR approved loan request ${loanId}.`,
-      normalizedDecision === 'Rejected' ? 'error' : 'success'
-    );
-    setLoanActionMessage(
-      normalizedDecision === 'Rejected' ? 'HR rejected the loan request.' : 'HR approved. Request moved to branch manager.'
+        : 'Department approved. Request moved to Manager.'
     );
   };
   const handleManagerLoanDecision = async (loanId, decision) => {
@@ -6470,18 +6384,21 @@ function App({ initialModuleId }) {
       showToast('Actor name and comment are required before approval.', 'error');
       return;
     }
+    if (!canRoleAccessLoanStage(currentUser?.role, 'manager')) {
+      showToast('Only Managers or Admins can approve at the Manager stage.', 'error');
+      return;
+    }
     const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const existingRow = findLoanRowForApproval(loanId);
-    if (!existingRow) {
+    const existingRow = normalizeLoanApprovalRecord(findLoanRowForApproval(loanId) || {});
+    if (!existingRow?.id) {
       showToast(`Loan request ${loanId} not found.`, 'error');
       return;
     }
-    if (String(existingRow.departmentApproval || '') !== 'Approved' || String(existingRow.hrApproval || '') !== 'Approved') {
+    if (
+      normalizeLoanStage(existingRow.departmentApproval) !== 'Approved' ||
+      normalizeLoanStage(existingRow.managerApproval) !== 'Pending'
+    ) {
       showToast(`Loan request ${loanId} is not ready for manager decision.`, 'error');
-      return;
-    }
-    if (String(existingRow.managerApproval || 'Pending') !== 'Pending') {
-      showToast(`Loan request ${loanId} already has a manager decision.`, 'error');
       return;
     }
     const nextRow = {
@@ -6490,7 +6407,8 @@ function App({ initialModuleId }) {
       managerApprover: input.actorName,
       managerComment: input.comment,
       managerApprovedOn: `${getTodayIsoDate()} ${getCurrentClockValue()}`,
-      status: normalizedDecision === 'Rejected' ? 'Rejected' : 'Approved',
+      hrApproval: normalizedDecision === 'Rejected' ? 'Rejected' : existingRow.hrApproval || 'Pending',
+      status: normalizedDecision === 'Rejected' ? 'Rejected' : 'Pending HR',
     };
     setLoanApprovalSavingId(loanId);
     try {
@@ -6500,12 +6418,12 @@ function App({ initialModuleId }) {
         body: JSON.stringify(nextRow),
       });
       if (!response.ok) {
-        showToast(`Failed to save manager decision for ${loanId}.`, 'error');
+        const data = await response.json().catch(() => null);
+        showToast(data?.error || `Failed to save manager decision for ${loanId}.`, 'error');
         return;
       }
       const data = await response.json();
-      const persisted = data.record || nextRow;
-      persistLoanApprovalRow(loanId, persisted);
+      persistLoanApprovalRow(loanId, data.record || nextRow);
     } catch (error) {
       showToast(`Error saving manager decision for ${loanId}.`, 'error');
     } finally {
@@ -6520,8 +6438,76 @@ function App({ initialModuleId }) {
     );
     setLoanActionMessage(
       normalizedDecision === 'Rejected'
-        ? 'Branch manager rejected the loan request.'
-        : 'Branch manager approved the loan request.'
+        ? 'Manager rejected the loan request.'
+        : 'Manager approved. Request moved to HR.'
+    );
+  };
+  const handleHrLoanDecision = async (loanId, decision) => {
+    if (!loanId) {
+      return;
+    }
+    const input = getLoanApprovalInput(loanId);
+    if (!input.actorName || !input.comment) {
+      setLoanActionMessage('Actor name and comment are required before approval.');
+      showToast('Actor name and comment are required before approval.', 'error');
+      return;
+    }
+    if (!canRoleAccessLoanStage(currentUser?.role, 'hr')) {
+      showToast('Only HR or Admins can approve at the HR stage.', 'error');
+      return;
+    }
+    const normalizedDecision = decision === 'Rejected' ? 'Rejected' : 'Approved';
+    const existingRow = normalizeLoanApprovalRecord(findLoanRowForApproval(loanId) || {});
+    if (!existingRow?.id) {
+      showToast(`Loan request ${loanId} not found.`, 'error');
+      return;
+    }
+    if (
+      normalizeLoanStage(existingRow.departmentApproval) !== 'Approved' ||
+      normalizeLoanStage(existingRow.managerApproval) !== 'Approved' ||
+      normalizeLoanStage(existingRow.hrApproval) !== 'Pending'
+    ) {
+      showToast(`Loan request ${loanId} is not ready for HR decision.`, 'error');
+      return;
+    }
+    const nextRow = {
+      ...existingRow,
+      hrApproval: normalizedDecision,
+      hrApprover: input.actorName,
+      hrComment: input.comment,
+      hrApprovedOn: `${getTodayIsoDate()} ${getCurrentClockValue()}`,
+      status: normalizedDecision === 'Rejected' ? 'Rejected' : 'Active',
+    };
+    setLoanApprovalSavingId(loanId);
+    try {
+      const response = await fetch(toApiUrl(`http://localhost:8000/api/modules/loan-records/${encodeURIComponent(nextRow.id)}`), {
+        method: 'PUT',
+        headers: jsonAuthHeaders,
+        body: JSON.stringify(nextRow),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        showToast(data?.error || `Failed to save HR decision for ${loanId}.`, 'error');
+        return;
+      }
+      const data = await response.json();
+      persistLoanApprovalRow(loanId, data.record || nextRow);
+    } catch (error) {
+      showToast(`Error saving HR decision for ${loanId}.`, 'error');
+    } finally {
+      setLoanApprovalSavingId(null);
+    }
+    setLoanApprovalDrafts((prev) => ({ ...prev, [loanId]: { actorName: input.actorName, comment: '' } }));
+    showToast(
+      normalizedDecision === 'Rejected'
+        ? `HR rejected loan request ${loanId}.`
+        : `HR approved and activated loan ${loanId}.`,
+      normalizedDecision === 'Rejected' ? 'error' : 'success'
+    );
+    setLoanActionMessage(
+      normalizedDecision === 'Rejected'
+        ? 'HR rejected the loan request.'
+        : 'HR approved. Loan is now Active and will deduct on payroll.'
     );
   };
   const handlePenaltyActionSave = async () => {
@@ -6930,10 +6916,36 @@ function App({ initialModuleId }) {
         }
       }
 
+      const salaryDeductionMode = String(formValues.salaryDeductionMode || 'fixed').trim() || 'fixed';
+      const salaryDeductionValue = Math.max(
+        0,
+        toNumberValue(
+          formValues.salaryDeductionValue !== undefined && formValues.salaryDeductionValue !== ''
+            ? formValues.salaryDeductionValue
+            : monthlyInstallment
+        )
+      );
+      const payrollProfileForDeduction =
+        findExactEmployeeBySearch(employeeBaseRows, formValues.loanEmployeeSearch) ||
+        employeeBaseRows.find((row) => String(row.id || '') === String(formValues.employeeId || '')) ||
+        null;
+      const resolvedMonthlyInstallment =
+        computeLoanSalaryDeduction(
+          {
+            salaryDeductionMode,
+            salaryDeductionValue,
+            monthlyInstallment,
+            balance: formValues.balance || principal,
+            amount: principal,
+          },
+          payrollProfileForDeduction || {}
+        ) || monthlyInstallment;
       computedLoanValues = {
         interestPercent: interestPercent || '',
         tenorMonths: tenorMonths || '',
-        monthlyInstallment: monthlyInstallment ? monthlyInstallment.toFixed(2) : '',
+        monthlyInstallment: resolvedMonthlyInstallment ? resolvedMonthlyInstallment.toFixed(2) : '',
+        salaryDeductionMode,
+        salaryDeductionValue: String(salaryDeductionValue || ''),
         balance: formValues.balance || principal ? String(formValues.balance || principal) : '',
         overduePenaltyPercentPerDay: appSettings.loanRules.overduePenaltyPercentPerDay,
       };
@@ -6949,18 +6961,16 @@ function App({ initialModuleId }) {
         currentUser && currentUser.role === 'employee'
           ? 'Pending'
           : String(formValues.managerApproval || '').trim() || 'Pending';
+      const requestedStatusLower = String(formValues.status || '').trim().toLowerCase();
       const derivedLoanStatus =
-        requestedDepartmentApproval === 'Rejected' ||
-        requestedHrApproval === 'Rejected' ||
-        requestedManagerApproval === 'Rejected'
-          ? 'Rejected'
-          : requestedDepartmentApproval !== 'Approved'
-            ? 'Pending Department'
-            : requestedHrApproval !== 'Approved'
-              ? 'Pending HR'
-              : requestedManagerApproval !== 'Approved'
-                ? 'Pending Manager'
-                : 'Approved';
+        requestedStatusLower === 'closed'
+          ? 'Closed'
+          : deriveLoanWorkflowStatus({
+              departmentApproval: requestedDepartmentApproval,
+              managerApproval: requestedManagerApproval,
+              hrApproval: requestedHrApproval,
+              status: formValues.status,
+            });
       computedLoanValues = {
         ...computedLoanValues,
         departmentApproval: requestedDepartmentApproval,
@@ -10553,6 +10563,16 @@ function App({ initialModuleId }) {
                   setLeaveApprovalDrafts={setLeaveApprovalDrafts}
                 />
               ) : null}
+              {activeModuleId === 'summary-sheet' ? (
+                <SummarySheetPage
+                  authHeaders={authHeaders}
+                  jsonAuthHeaders={jsonAuthHeaders}
+                  appSettings={appSettings}
+                  downloadCsv={downloadCsv}
+                  downloadPdf={downloadPdf}
+                  showToast={showToast}
+                />
+              ) : null}
               {activeModuleId === 'loan-records' ? (
                 <LoanManagementPage
                   appSettings={appSettings}
@@ -11800,6 +11820,7 @@ function App({ initialModuleId }) {
                         setLoanApprovalDrafts={setLoanApprovalDrafts}
                         loanApprovalSavingId={loanApprovalSavingId}
                         appSettings={appSettings}
+                        currentUser={currentUser}
                         getApprovalBadgeClass={getApprovalBadgeClass}
                         handleDepartmentLoanDecision={handleDepartmentLoanDecision}
                         handleHrLoanDecision={handleHrLoanDecision}

@@ -79,8 +79,15 @@ export const computePayrollPreviewValues = (values, appSettings) => {
     grossPay >= taxMinAmount ? calcStatutory(statutoryRules.taxMode || 'percent-basic', statutoryRules.taxValue ?? 0) : 0;
   const otherDeduction = toNumberValue(values.otherDeduction);
   const misconductDeduction = Math.max(0, toNumberValue(values.misconductDeduction));
+  const loanDeduction = Math.max(0, toNumberValue(values.loanDeduction));
   const totalDeductions =
-    napsaDeduction + nhimaDeduction + taxDeduction + otherDeduction + totalAttendancePenalty + misconductDeduction;
+    napsaDeduction +
+    nhimaDeduction +
+    taxDeduction +
+    otherDeduction +
+    loanDeduction +
+    totalAttendancePenalty +
+    misconductDeduction;
   const netPayable = totalEarnings - totalDeductions;
   return {
     grossPay,
@@ -98,6 +105,7 @@ export const computePayrollPreviewValues = (values, appSettings) => {
     absentPenalty,
     otherDeduction,
     misconductDeduction,
+    loanDeduction,
   };
 };
 

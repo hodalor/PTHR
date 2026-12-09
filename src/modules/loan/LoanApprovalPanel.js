@@ -1,20 +1,4 @@
-const normalizeStage = (value) => {
-  const normalized = String(value || '').trim();
-  if (!normalized) {
-    return 'Pending';
-  }
-  const lower = normalized.toLowerCase();
-  if (lower === 'approved') {
-    return 'Approved';
-  }
-  if (lower === 'rejected') {
-    return 'Rejected';
-  }
-  if (lower === 'pending') {
-    return 'Pending';
-  }
-  return normalized;
-};
+import { canRoleAccessLoanStage, normalizeLoanStage } from './loanWorkflow';
 
 export default function LoanApprovalPanel({
   selectedLoanDetailRow,
@@ -23,6 +7,7 @@ export default function LoanApprovalPanel({
   setLoanApprovalDrafts,
   loanApprovalSavingId,
   appSettings,
+  currentUser,
   getApprovalBadgeClass,
   handleDepartmentLoanDecision,
   handleHrLoanDecision,
@@ -31,14 +16,22 @@ export default function LoanApprovalPanel({
   if (!selectedLoanDetailRow) {
     return null;
   }
-  const departmentApproval = normalizeStage(selectedLoanDetailRow.departmentApproval);
-  const hrApproval = normalizeStage(selectedLoanDetailRow.hrApproval);
-  const managerApproval = normalizeStage(selectedLoanDetailRow.managerApproval);
+  const departmentApproval = normalizeLoanStage(selectedLoanDetailRow.departmentApproval);
+  const managerApproval = normalizeLoanStage(selectedLoanDetailRow.managerApproval);
+  const hrApproval = normalizeLoanStage(selectedLoanDetailRow.hrApproval);
+  const role = String(currentUser?.role || '').trim().toLowerCase();
   const saving = loanApprovalSavingId === selectedLoanDetailRow.id;
-  const canDepartmentAct = departmentApproval === 'Pending';
-  const canHrAct = departmentApproval === 'Approved' && hrApproval === 'Pending';
+  const canDepartmentAct =
+    canRoleAccessLoanStage(role, 'department') && departmentApproval === 'Pending';
   const canManagerAct =
-    departmentApproval === 'Approved' && hrApproval === 'Approved' && managerApproval === 'Pending';
+    canRoleAccessLoanStage(role, 'manager') &&
+    departmentApproval === 'Approved' &&
+    managerApproval === 'Pending';
+  const canHrAct =
+    canRoleAccessLoanStage(role, 'hr') &&
+    departmentApproval === 'Approved' &&
+    managerApproval === 'Approved' &&
+    hrApproval === 'Pending';
 
   return (
     <div className="penalty-action-card">
@@ -50,13 +43,16 @@ export default function LoanApprovalPanel({
       <span>{selectedLoanDetailRow.purpose || selectedLoanDetailRow.reason || 'No purpose provided.'}</span>
       <div className="details-badges">
         <span className={`approval-stage-badge ${getApprovalBadgeClass(departmentApproval)}`}>
-          Department: {departmentApproval}
+          1. Department: {departmentApproval}
         </span>
-        <span className={`approval-stage-badge ${getApprovalBadgeClass(hrApproval)}`}>HR: {hrApproval}</span>
         <span className={`approval-stage-badge ${getApprovalBadgeClass(managerApproval)}`}>
-          Manager: {managerApproval}
+          2. Manager: {managerApproval}
         </span>
+        <span className={`approval-stage-badge ${getApprovalBadgeClass(hrApproval)}`}>3. HR: {hrApproval}</span>
       </div>
+      <p className="settings-help-text">
+        Graded flow: Department → Manager → HR. After HR approval the loan becomes Active and can deduct from salary.
+      </p>
       <div className="details-grid-table">
         <div className="detail-cell">
           <span>Department Actor</span>
@@ -67,6 +63,14 @@ export default function LoanApprovalPanel({
           <strong>{selectedLoanDetailRow.departmentComment || '—'}</strong>
         </div>
         <div className="detail-cell">
+          <span>Manager Actor</span>
+          <strong>{selectedLoanDetailRow.managerApprover || '—'}</strong>
+        </div>
+        <div className="detail-cell">
+          <span>Manager Comment</span>
+          <strong>{selectedLoanDetailRow.managerComment || '—'}</strong>
+        </div>
+        <div className="detail-cell">
           <span>HR Actor</span>
           <strong>{selectedLoanDetailRow.hrApprover || '—'}</strong>
         </div>
@@ -75,12 +79,20 @@ export default function LoanApprovalPanel({
           <strong>{selectedLoanDetailRow.hrComment || '—'}</strong>
         </div>
         <div className="detail-cell">
-          <span>Manager Actor</span>
-          <strong>{selectedLoanDetailRow.managerApprover || '—'}</strong>
+          <span>Salary Deduction</span>
+          <strong>
+            {selectedLoanDetailRow.salaryDeductionMode === 'percent-basic'
+              ? `${selectedLoanDetailRow.salaryDeductionValue || 0}% of basic`
+              : selectedLoanDetailRow.salaryDeductionMode === 'percent-gross'
+                ? `${selectedLoanDetailRow.salaryDeductionValue || 0}% of gross`
+                : `${appSettings.defaultCurrency} ${Number(selectedLoanDetailRow.monthlyInstallment || selectedLoanDetailRow.salaryDeductionValue || 0).toFixed(2)} / month`}
+          </strong>
         </div>
         <div className="detail-cell">
-          <span>Manager Comment</span>
-          <strong>{selectedLoanDetailRow.managerComment || '—'}</strong>
+          <span>Balance</span>
+          <strong>
+            {appSettings.defaultCurrency} {Number(selectedLoanDetailRow.balance || selectedLoanDetailRow.amount || 0).toFixed(2)}
+          </strong>
         </div>
       </div>
       {loanViewTab !== 'requests' ? (
@@ -88,7 +100,12 @@ export default function LoanApprovalPanel({
           <label>
             <span>Actor</span>
             <input
-              value={(loanApprovalDrafts[selectedLoanDetailRow.id] || {}).actorName || appSettings.penaltyActorUsername || ''}
+              value={
+                (loanApprovalDrafts[selectedLoanDetailRow.id] || {}).actorName ||
+                currentUser?.fullName ||
+                appSettings.penaltyActorUsername ||
+                ''
+              }
               onChange={(event) =>
                 setLoanApprovalDrafts((prev) => ({
                   ...prev,
@@ -136,26 +153,6 @@ export default function LoanApprovalPanel({
                 </button>
               </>
             ) : null}
-            {loanViewTab === 'hr' ? (
-              <>
-                <button
-                  type="button"
-                  className="mini-btn"
-                  disabled={!canHrAct || saving}
-                  onClick={() => handleHrLoanDecision(selectedLoanDetailRow.id, 'Approved')}
-                >
-                  Approve
-                </button>
-                <button
-                  type="button"
-                  className="mini-btn danger"
-                  disabled={!canHrAct || saving}
-                  onClick={() => handleHrLoanDecision(selectedLoanDetailRow.id, 'Rejected')}
-                >
-                  Reject
-                </button>
-              </>
-            ) : null}
             {loanViewTab === 'manager' ? (
               <>
                 <button
@@ -176,15 +173,39 @@ export default function LoanApprovalPanel({
                 </button>
               </>
             ) : null}
+            {loanViewTab === 'hr' ? (
+              <>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={!canHrAct || saving}
+                  onClick={() => handleHrLoanDecision(selectedLoanDetailRow.id, 'Approved')}
+                >
+                  Approve & Activate
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn danger"
+                  disabled={!canHrAct || saving}
+                  onClick={() => handleHrLoanDecision(selectedLoanDetailRow.id, 'Rejected')}
+                >
+                  Reject
+                </button>
+              </>
+            ) : null}
           </div>
-          {!canDepartmentAct && loanViewTab === 'department' ? (
-            <p className="settings-help-text">This loan is no longer waiting for department approval.</p>
-          ) : null}
-          {loanViewTab === 'hr' && !canHrAct ? (
-            <p className="settings-help-text">Department must approve first, and HR must still be Pending.</p>
+          {loanViewTab === 'department' && !canDepartmentAct ? (
+            <p className="settings-help-text">Only Managers (or Admins) can act here while status is Pending.</p>
           ) : null}
           {loanViewTab === 'manager' && !canManagerAct ? (
-            <p className="settings-help-text">Department and HR must approve first, and Manager must still be Pending.</p>
+            <p className="settings-help-text">
+              Department must approve first. Only Managers (or Admins) can act while Manager is Pending.
+            </p>
+          ) : null}
+          {loanViewTab === 'hr' && !canHrAct ? (
+            <p className="settings-help-text">
+              Department and Manager must approve first. Only HR (or Admins) can activate the loan.
+            </p>
           ) : null}
         </div>
       ) : null}

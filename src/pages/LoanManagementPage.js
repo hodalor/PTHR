@@ -34,7 +34,7 @@ export default function LoanManagementPage({
     <div className="attendance-ops-card">
       <div className="attendance-ops-head">
         <h4>Loan System</h4>
-        <span>Request list • Department approval • HR approval • Manager approval</span>
+        <span>Graded flow • Department → Manager → HR → Active</span>
       </div>
       {loanPageLoading && loanRequestFilteredRows.length > 0 ? (
         <div style={{ marginBottom: 10, color: '#607098', fontSize: 13 }}>

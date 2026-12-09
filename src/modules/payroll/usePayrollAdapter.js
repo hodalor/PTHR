@@ -58,6 +58,7 @@ const payrollDetailSections = [
       'noClockOutPenalty',
       'absentPenalty',
       'misconductDeduction',
+      'loanDeduction',
       'totalDeductions',
     ],
   },

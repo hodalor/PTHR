@@ -1453,6 +1453,40 @@ tbody tr:hover {
   line-height: 1.5;
 }
 
+.summary-sheet-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid #dbe5f3;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.summary-sheet-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.summary-sheet-table th,
+.summary-sheet-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #e8eef7;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.summary-sheet-table th {
+  position: sticky;
+  top: 0;
+  background: #f3f7fd;
+  color: #42557a;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  z-index: 1;
+}
+
 .attendance-ops-form input,
 .attendance-ops-form select,
 .attendance-ops-form textarea,
