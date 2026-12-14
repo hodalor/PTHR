@@ -68,7 +68,7 @@ export const normalizeLoanApprovalRecord = (record) => {
     fallbackStage
   );
   const hrApproval = normalizeLoanStage(source.hrApproval, fallbackStage);
-  return {
+  return normalizeLoanDeductionSchedule({
     ...source,
     departmentApproval,
     managerApproval,
@@ -79,7 +79,7 @@ export const normalizeLoanApprovalRecord = (record) => {
       hrApproval,
       status: source.status,
     }),
-  };
+  });
 };
 
 export const canRoleAccessLoanStage = (role, stage) => {
@@ -155,4 +155,105 @@ export const describeLoanDeduction = (loan, currency = '') => {
     return `${value}% of gross pay`;
   }
   return `${prefix}${value.toFixed(2)} / month`;
+};
+
+
+const roundLoanMoney = (value) => Math.round(((Number(value) || 0) + Number.EPSILON) * 100) / 100;
+
+const loanIsoDate = (value) => {
+  const textValue = String(value || '').trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(textValue) ? textValue : '';
+};
+
+export const normalizeDeductionDay = (value) => {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return 30;
+  }
+  const day = Math.round(Number(value));
+  if (!Number.isFinite(day)) {
+    return 30;
+  }
+  return Math.max(1, Math.min(31, day));
+};
+
+const daysInMonth = (year, monthIndex) => new Date(year, monthIndex + 1, 0).getDate();
+
+export const deductionDateForMonth = (year, monthIndex, deductionDayOfMonth) => {
+  const day = Math.min(normalizeDeductionDay(deductionDayOfMonth), daysInMonth(year, monthIndex));
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+};
+
+const listDeductionHistory = (loan) => {
+  if (!Array.isArray(loan?.deductionHistory)) {
+    return [];
+  }
+  return loan.deductionHistory
+    .filter((entry) => /^\d{4}-\d{2}$/.test(String(entry?.month || '').slice(0, 7)))
+    .map((entry) => ({
+      month: String(entry.month).slice(0, 7),
+      date: loanIsoDate(entry.date),
+      amount: roundLoanMoney(entry.amount),
+      payrollId: String(entry.payrollId || ''),
+      source: ['auto', 'manual', 'backdate'].includes(entry.source) ? entry.source : 'manual',
+    }));
+};
+
+const scheduledInstallmentSeed = (loan) => {
+  const monthly = Math.max(0, Number(loan?.monthlyInstallment) || 0);
+  if (monthly > 0) {
+    return monthly;
+  }
+  const mode = String(loan?.salaryDeductionMode || loan?.deductionMode || 'fixed').trim().toLowerCase();
+  const value = Math.max(0, Number(loan?.salaryDeductionValue ?? loan?.deductionValue) || 0);
+  if (value > 0 && (mode === 'fixed' || mode === 'amount' || mode === '')) {
+    return value;
+  }
+  return 0;
+};
+
+const schedulePrincipal = (loan) => {
+  const amount = Math.max(0, Number(loan?.amount) || 0);
+  const balanceText = loan?.balance;
+  const balance =
+    balanceText === undefined || balanceText === null || String(balanceText).trim() === ''
+      ? amount
+      : Math.max(0, Number(balanceText) || 0);
+  const posted = listDeductionHistory(loan).reduce((sum, entry) => roundLoanMoney(sum + entry.amount), 0);
+  return roundLoanMoney(balance + posted) || amount;
+};
+
+const scheduledInstallmentCount = (loan) => {
+  const tenor = Number(loan?.tenorMonths);
+  if (Number.isFinite(tenor) && tenor > 0) {
+    return Math.round(tenor);
+  }
+  const installment = scheduledInstallmentSeed(loan);
+  const numerator = schedulePrincipal(loan);
+  if (!(installment > 0) || !(numerator > 0)) {
+    return 0;
+  }
+  return Math.ceil(numerator / installment);
+};
+
+export const normalizeLoanDeductionSchedule = (loan) => {
+  const source = loan || {};
+  const deductionStartDate = loanIsoDate(source.deductionStartDate) || loanIsoDate(source.issuedOn);
+  const deductionDayOfMonth = normalizeDeductionDay(source.deductionDayOfMonth);
+  const count = scheduledInstallmentCount(source);
+  let deductionEndDate = '';
+  const startMatch = deductionStartDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (startMatch && count > 0) {
+    const start = new Date(Number(startMatch[1]), Number(startMatch[2]) - 1 + (count - 1), 1);
+    deductionEndDate = deductionDateForMonth(start.getFullYear(), start.getMonth(), deductionDayOfMonth);
+  }
+  const next = {
+    ...source,
+    deductionStartDate,
+    deductionDayOfMonth,
+    deductionEndDate,
+  };
+  if (Array.isArray(source.deductionHistory)) {
+    next.deductionHistory = listDeductionHistory(source);
+  }
+  return next;
 };

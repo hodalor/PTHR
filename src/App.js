@@ -26,6 +26,7 @@ import {
   deriveLoanWorkflowStatus,
   getLoanTabsForRole,
   normalizeLoanApprovalRecord,
+  normalizeLoanDeductionSchedule,
   normalizeLoanStage,
 } from './modules/loan/loanWorkflow';
 import SummarySheetPage from './pages/SummarySheetPage';
@@ -6960,6 +6961,16 @@ function App({ initialModuleId }) {
           },
           payrollProfileForDeduction || {}
         ) || monthlyInstallment;
+      const loanSchedule = normalizeLoanDeductionSchedule({
+        ...formValues,
+        issuedOn: formValues.issuedOn || todayIsoDate,
+        tenorMonths,
+        monthlyInstallment: resolvedMonthlyInstallment || monthlyInstallment,
+        salaryDeductionMode,
+        salaryDeductionValue,
+        amount: principal,
+        balance: formValues.balance || principal,
+      });
       computedLoanValues = {
         interestPercent: interestPercent || '',
         tenorMonths: tenorMonths || '',
@@ -6968,6 +6979,9 @@ function App({ initialModuleId }) {
         salaryDeductionValue: String(salaryDeductionValue || ''),
         balance: formValues.balance || principal ? String(formValues.balance || principal) : '',
         overduePenaltyPercentPerDay: appSettings.loanRules.overduePenaltyPercentPerDay,
+        deductionStartDate: loanSchedule.deductionStartDate,
+        deductionDayOfMonth: loanSchedule.deductionDayOfMonth,
+        deductionEndDate: loanSchedule.deductionEndDate,
       };
       const requestedDepartmentApproval =
         currentUser && currentUser.role === 'employee'
@@ -11845,6 +11859,9 @@ function App({ initialModuleId }) {
                         handleDepartmentLoanDecision={handleDepartmentLoanDecision}
                         handleHrLoanDecision={handleHrLoanDecision}
                         handleManagerLoanDecision={handleManagerLoanDecision}
+                        jsonAuthHeaders={jsonAuthHeaders}
+                        showToast={showToast}
+                        onLoanUpdated={persistLoanApprovalRow}
                       />
                     ) : null}
 

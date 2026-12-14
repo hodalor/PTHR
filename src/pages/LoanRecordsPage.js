@@ -1,4 +1,5 @@
 import React from 'react';
+import { normalizeLoanDeductionSchedule } from '../modules/loan/loanWorkflow';
 
 export default function LoanRecordsPage({
   formValues,
@@ -12,7 +13,17 @@ export default function LoanRecordsPage({
   const getFieldByKey = (key) => visibleFormFields.find((field) => field.key === key);
 
   const leftFieldKeys = ['employee', 'employeeId', 'type', 'amount', 'interestPercent'];
-  const rightFieldKeys = ['tenorMonths', 'monthlyInstallment', 'issuedOn', 'balance', 'status'];
+  const rightFieldKeys = [
+    'tenorMonths',
+    'monthlyInstallment',
+    'salaryDeductionMode',
+    'salaryDeductionValue',
+    'issuedOn',
+    'deductionStartDate',
+    'deductionDayOfMonth',
+    'balance',
+    'status',
+  ];
 
   const leftFields = leftFieldKeys.map(getFieldByKey).filter(Boolean);
   const rightFields = rightFieldKeys.map(getFieldByKey).filter(Boolean);
@@ -74,6 +85,19 @@ export default function LoanRecordsPage({
         <p className="form-section-title">More Details</p>
         <div className="form-grid">
           {rightFields.map((field) => renderFormFieldControl(field))}
+          <label>
+            <span>Deduction end date</span>
+            <input
+              type="date"
+              readOnly
+              value={
+                normalizeLoanDeductionSchedule({
+                  ...formValues,
+                  deductionEndDate: '',
+                }).deductionEndDate || ''
+              }
+            />
+          </label>
         </div>
       </div>
       {loanInstallmentPreview ? (
