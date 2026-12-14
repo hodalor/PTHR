@@ -260,60 +260,508 @@ function computeLoanInstallmentAmount(loan, employee = {}) {
   if (!(amount > 0) && installment > 0) {
     amount = installment;
   }
-  const balance = Math.max(0, toNumberValue(loan?.balance ?? loan?.amount));
+  const explicitBalance = !(
+    loan?.balance === undefined ||
+    loan?.balance === null ||
+    String(loan.balance).trim() === ''
+  );
+  const balance = explicitBalance
+    ? Math.max(0, toNumberValue(loan.balance))
+    : Math.max(0, toNumberValue(loan?.amount));
+  if (explicitBalance && balance <= 0) {
+    return 0;
+  }
   if (balance > 0) {
     amount = Math.min(amount, balance);
   }
   return roundMoney(amount);
 }
 
-async function computeLoanDeductionSummary(db, { employeeIds = null, employees = [] } = {}) {
+function normalizeIsoDateOnly(value) {
+  const textValue = String(value || '').trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(textValue) ? textValue : '';
+}
+
+function normalizeDeductionDay(value) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return 30;
+  }
+  const day = Math.round(Number(value));
+  if (!Number.isFinite(day)) {
+    return 30;
+  }
+  return Math.max(1, Math.min(31, day));
+}
+
+function deductionDateForMonth(year, monthIndex, deductionDayOfMonth) {
+  return isoDateFromParts(year, monthIndex, normalizeDeductionDay(deductionDayOfMonth));
+}
+
+function addCalendarMonths(year, monthIndex, count) {
+  const shifted = new Date(year, monthIndex + count, 1);
+  return { year: shifted.getFullYear(), monthIndex: shifted.getMonth() };
+}
+
+function listDeductionHistory(loan) {
+  if (!Array.isArray(loan?.deductionHistory)) {
+    return [];
+  }
+  return loan.deductionHistory
+    .filter((entry) => /^\d{4}-\d{2}$/.test(String(entry?.month || '').slice(0, 7)))
+    .map((entry) => ({
+      month: String(entry.month).slice(0, 7),
+      date: normalizeIsoDateOnly(entry.date),
+      amount: roundMoney(entry.amount),
+      payrollId: String(entry.payrollId || ''),
+      source: ['auto', 'manual', 'backdate'].includes(entry.source) ? entry.source : 'manual',
+    }));
+}
+
+function findDeductionHistoryEntry(loan, month) {
+  const target = String(month || '').slice(0, 7);
+  return listDeductionHistory(loan).find((entry) => entry.month === target) || null;
+}
+
+function loanOutstandingBalance(loan) {
+  if (loan?.balance === undefined || loan?.balance === null || String(loan.balance).trim() === '') {
+    return Math.max(0, toNumberValue(loan?.amount));
+  }
+  return Math.max(0, toNumberValue(loan.balance));
+}
+
+function scheduledInstallmentSeed(loan) {
+  const monthly = toNumberValue(loan?.monthlyInstallment);
+  if (monthly > 0) {
+    return monthly;
+  }
+  const mode = String(loan?.salaryDeductionMode || loan?.deductionMode || 'fixed').trim().toLowerCase();
+  const value = toNumberValue(loan?.salaryDeductionValue ?? loan?.deductionValue);
+  if (value > 0 && (mode === 'fixed' || mode === 'amount' || mode === '')) {
+    return value;
+  }
+  return 0;
+}
+
+function schedulePrincipal(loan) {
+  const amount = toNumberValue(loan?.amount);
+  const restored = roundMoney(
+    loanOutstandingBalance(loan) +
+      listDeductionHistory(loan).reduce((sum, entry) => roundMoney(sum + toNumberValue(entry.amount)), 0)
+  );
+  return restored || amount;
+}
+
+function scheduledInstallmentCount(loan) {
+  const tenor = Number(loan?.tenorMonths);
+  if (Number.isFinite(tenor) && tenor > 0) {
+    return Math.round(tenor);
+  }
+  const installment = scheduledInstallmentSeed(loan);
+  const numerator = schedulePrincipal(loan);
+  if (!(installment > 0) || !(numerator > 0)) {
+    return 0;
+  }
+  return Math.ceil(numerator / installment);
+}
+
+function normalizeLoanDeductionSchedule(loan) {
+  const source = loan || {};
+  const deductionStartDate = normalizeIsoDateOnly(source.deductionStartDate) || normalizeIsoDateOnly(source.issuedOn);
+  const deductionDayOfMonth = normalizeDeductionDay(source.deductionDayOfMonth);
+  const count = scheduledInstallmentCount(source);
+  let deductionEndDate = '';
+  const start = parseIsoDate(deductionStartDate);
+  if (start && count > 0) {
+    const end = addCalendarMonths(start.year, start.monthIndex, count - 1);
+    deductionEndDate = deductionDateForMonth(end.year, end.monthIndex, deductionDayOfMonth);
+  }
+  return {
+    ...source,
+    deductionStartDate,
+    deductionDayOfMonth,
+    deductionEndDate,
+    deductionHistory: listDeductionHistory(source),
+  };
+}
+
+function isLoanCountableStatus(status) {
+  const normalized = String(status || '').trim().toLowerCase();
+  return normalized === 'active' || normalized === 'approved';
+}
+
+function isMonthInDeductionWindow(loan, payrollMonth) {
+  const scheduled = normalizeLoanDeductionSchedule(loan);
+  const month = String(payrollMonth || '').slice(0, 7);
+  const startMonth = String(scheduled.deductionStartDate || '').slice(0, 7);
+  const endMonth = String(scheduled.deductionEndDate || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month) || !/^\d{4}-\d{2}$/.test(startMonth) || !/^\d{4}-\d{2}$/.test(endMonth)) {
+    return false;
+  }
+  return month >= startMonth && month <= endMonth;
+}
+
+function hasDeductionDayArrived(loan, payrollMonth, asOfDate) {
+  const month = String(payrollMonth || '').slice(0, 7);
+  const match = month.match(/^(\d{4})-(\d{2})$/);
+  if (!match) {
+    return false;
+  }
+  const deductionDate = deductionDateForMonth(Number(match[1]), Number(match[2]) - 1, loan?.deductionDayOfMonth);
+  const today = String(asOfDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) {
+    return false;
+  }
+  return deductionDate <= today;
+}
+
+function resolveLoanMonthDeduction(loan, employee, payrollMonth, options = {}) {
+  const scheduled = normalizeLoanDeductionSchedule(loan);
+  const month = String(payrollMonth || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return { apply: false, amount: 0, alreadyPosted: false };
+  }
+  const existing = findDeductionHistoryEntry(scheduled, month);
+  if (existing && toNumberValue(existing.amount) > 0) {
+    return {
+      apply: true,
+      amount: roundMoney(existing.amount),
+      alreadyPosted: true,
+      date: existing.date,
+      source: existing.source || 'auto',
+    };
+  }
+  if (!isMonthInDeductionWindow(scheduled, month)) {
+    return { apply: false, amount: 0, alreadyPosted: false };
+  }
+  if (!options.explicit && !hasDeductionDayArrived(scheduled, month, options.asOfDate)) {
+    return { apply: false, amount: 0, alreadyPosted: false };
+  }
+  const amount = computeLoanInstallmentAmount(scheduled, employee || {});
+  if (!(amount > 0)) {
+    return { apply: false, amount: 0, alreadyPosted: false };
+  }
+  const [year, monthNumber] = month.split('-').map(Number);
+  return {
+    apply: true,
+    amount,
+    alreadyPosted: false,
+    date: deductionDateForMonth(year, monthNumber - 1, scheduled.deductionDayOfMonth),
+    source: 'auto',
+  };
+}
+
+function postLoanDeduction(loan, { month, date, amount, payrollId, source } = {}) {
+  const scheduled = normalizeLoanDeductionSchedule(loan);
+  const monthKey = String(month || '').slice(0, 7);
+  const history = listDeductionHistory(scheduled).map((entry) => ({ ...entry }));
+  const index = history.findIndex((entry) => entry.month === monthKey);
+  const previous = index >= 0 ? roundMoney(history[index].amount) : 0;
+  const nextAmount = roundMoney(amount);
+  const entry = {
+    month: monthKey,
+    date: normalizeIsoDateOnly(date),
+    amount: nextAmount,
+    payrollId: String(payrollId || (index >= 0 ? history[index].payrollId : '') || ''),
+    source: source || (index >= 0 ? history[index].source : '') || 'auto',
+  };
+  if (index >= 0) {
+    history[index] = { ...history[index], ...entry };
+  } else {
+    history.push(entry);
+  }
+  const delta = roundMoney(nextAmount - previous);
+  const balance = roundMoney(Math.max(0, loanOutstandingBalance(scheduled) - delta));
+  const next = {
+    ...scheduled,
+    deductionHistory: history,
+    balance,
+  };
+  if (balance <= 0) {
+    next.status = 'Closed';
+  } else if (String(scheduled.status || '').trim().toLowerCase() === 'closed') {
+    next.status = 'Active';
+  }
+  return next;
+}
+
+function applyManualLoanDeduction(loan, { month, date, amount, payrollId, employee, asOfDate } = {}) {
+  const monthKey = String(month || '').trim().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(monthKey)) {
+    throw new Error('month must be YYYY-MM');
+  }
+  const scheduled = normalizeLoanDeductionSchedule(loan);
+  const existing = findDeductionHistoryEntry(scheduled, monthKey);
+  const previous = existing ? roundMoney(existing.amount) : 0;
+  const available = roundMoney(loanOutstandingBalance(scheduled) + previous);
+  if (!(available > 0)) {
+    throw new Error('This loan has no remaining balance to deduct');
+  }
+  let nextAmount;
+  if (amount === undefined || amount === null || String(amount).trim() === '') {
+    nextAmount = computeLoanInstallmentAmount({ ...scheduled, balance: available }, employee || {});
+  } else {
+    nextAmount = roundMoney(amount);
+  }
+  nextAmount = roundMoney(Math.min(nextAmount, available));
+  if (!(nextAmount > 0)) {
+    throw new Error('Deduction amount must be greater than zero');
+  }
+  const [year, monthNumber] = monthKey.split('-').map(Number);
+  const deductionDate = normalizeIsoDateOnly(date) || deductionDateForMonth(year, monthNumber - 1, scheduled.deductionDayOfMonth);
+  const today = String(asOfDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const source = monthKey < today.slice(0, 7) || deductionDate < today ? 'backdate' : 'manual';
+  return postLoanDeduction(scheduled, {
+    month: monthKey,
+    date: deductionDate,
+    amount: nextAmount,
+    payrollId,
+    source,
+  });
+}
+
+function summarizeLoanMonthDeductions(loans, employee, payrollMonth, options = {}) {
+  const month = String(payrollMonth || '').slice(0, 7);
+  const breakdown = [];
+  const mutations = [];
+  let total = 0;
+  (Array.isArray(loans) ? loans : []).forEach((loan) => {
+    const existing = findDeductionHistoryEntry(loan, month);
+    if (!isLoanCountableStatus(loan?.status) && !(existing && toNumberValue(existing.amount) > 0)) {
+      return;
+    }
+    const decision = resolveLoanMonthDeduction(loan, employee, month, options);
+    if (!decision.apply || !(decision.amount > 0)) {
+      return;
+    }
+    total = roundMoney(total + decision.amount);
+    breakdown.push({
+      label: String(loan?.type || 'Loan').trim() || 'Loan',
+      amount: decision.amount,
+      loanId: String(loan?.id || ''),
+      month,
+      date: decision.date || '',
+    });
+    if (!decision.alreadyPosted && loan?._id) {
+      const posted = postLoanDeduction(loan, {
+        month,
+        date: decision.date,
+        amount: decision.amount,
+        payrollId: options.payrollId || '',
+        source: 'auto',
+      });
+      mutations.push({
+        _id: loan._id,
+        id: loan.id,
+        employeeKey: String(loan.employeeId || '').trim().toUpperCase(),
+        month,
+        balance: posted.balance,
+        status: posted.status,
+        deductionStartDate: posted.deductionStartDate,
+        deductionDayOfMonth: posted.deductionDayOfMonth,
+        deductionEndDate: posted.deductionEndDate,
+        deductionHistory: posted.deductionHistory,
+      });
+    }
+  });
+  return { total: roundMoney(total), breakdown, mutations };
+}
+
+function patchPayrollLoanDeduction(row, { loanDeduction, loanBreakdown, markBackdated } = {}) {
+  const oldLoan = toNumberValue(row?.loanDeduction);
+  const nextLoan = roundMoney(loanDeduction);
+  const totalDeductions = roundMoney(toNumberValue(row?.totalDeductions) - oldLoan + nextLoan);
+  const earnings = toNumberValue(row?.totalEarnings ?? row?.grossPay ?? row?.basicPay);
+  const netPayable = Math.max(0, roundMoney(earnings - totalDeductions));
+  const patch = {
+    loanDeduction: nextLoan.toFixed(2),
+    loanBreakdown: Array.isArray(loanBreakdown) ? loanBreakdown : [],
+    totalDeductions: totalDeductions.toFixed(2),
+    netPayable: netPayable.toFixed(2),
+  };
+  if (markBackdated) {
+    patch.loanDeductionBackdated = true;
+  }
+  return patch;
+}
+
+function selectPayrollRowForMonth(rows, month) {
+  const target = String(month || '').slice(0, 7);
+  return (Array.isArray(rows) ? rows : []).find((row) => toMonthValue(row?.payrollMonth || row?.month || row?.period) === target) || null;
+}
+
+async function persistLoanDeductionMutations(db, mutations, payrollId) {
+  const nowIso = new Date().toISOString();
+  for (const mutation of mutations || []) {
+    if (!mutation?._id) {
+      continue;
+    }
+    const history = (Array.isArray(mutation.deductionHistory) ? mutation.deductionHistory : []).map((entry) => {
+      if (payrollId && entry?.month === mutation.month && !entry.payrollId) {
+        return { ...entry, payrollId: String(payrollId) };
+      }
+      return entry;
+    });
+    await db.collection('loanRecords').updateOne(
+      { _id: mutation._id },
+      {
+        $set: {
+          deductionHistory: history,
+          balance: mutation.balance,
+          status: mutation.status,
+          deductionStartDate: mutation.deductionStartDate,
+          deductionDayOfMonth: mutation.deductionDayOfMonth,
+          deductionEndDate: mutation.deductionEndDate,
+          updatedAt: nowIso,
+        },
+      }
+    );
+  }
+}
+
+async function computeLoanDeductionSummary(db, { employeeIds = null, employees = [], payrollMonth = '', asOfDate = '', explicit = false } = {}) {
+  const month = String(payrollMonth || '').slice(0, 7);
+  const summary = new Map();
+  summary.loanMutations = [];
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return summary;
+  }
   const query = {
-    status: { $in: ['Active', 'active', 'Approved', 'approved'] },
+    $or: [
+      { status: { $in: ['Active', 'active', 'Approved', 'approved'] } },
+      { 'deductionHistory.month': month },
+    ],
   };
   if (Array.isArray(employeeIds) && employeeIds.length > 0) {
     query.employeeId = { $in: employeeIds.map((id) => new RegExp(`^${escapeRegex(id)}$`, 'i')) };
   }
-  const loans = await db
-    .collection('loanRecords')
-    .find(query, {
-      projection: {
-        employeeId: 1,
-        employee: 1,
-        type: 1,
-        amount: 1,
-        balance: 1,
-        monthlyInstallment: 1,
-        salaryDeductionMode: 1,
-        salaryDeductionValue: 1,
-        status: 1,
-      },
-    })
-    .toArray();
+  const loans = await db.collection('loanRecords').find(query).toArray();
   const employeeById = new Map(
     (Array.isArray(employees) ? employees : []).map((employee) => [String(employee.id || '').trim().toUpperCase(), employee])
   );
-  const summary = new Map();
+  const loansByEmployee = new Map();
   loans.forEach((loan) => {
     const key = String(loan.employeeId || '').trim().toUpperCase();
     if (!key) {
       return;
     }
-    const employee = employeeById.get(key) || {};
-    const amount = computeLoanInstallmentAmount(loan, employee);
-    if (!(amount > 0)) {
-      return;
+    const bucket = loansByEmployee.get(key) || [];
+    bucket.push(loan);
+    loansByEmployee.set(key, bucket);
+  });
+  loansByEmployee.forEach((employeeLoans, key) => {
+    const result = summarizeLoanMonthDeductions(employeeLoans, employeeById.get(key) || {}, month, { asOfDate, explicit });
+    if (result.breakdown.length > 0) {
+      summary.set(key, { total: result.total, breakdown: result.breakdown });
     }
-    const current = summary.get(key) || { total: 0, breakdown: [] };
-    current.total = roundMoney(current.total + amount);
-    current.breakdown.push({
-      label: String(loan.type || 'Loan').trim() || 'Loan',
-      amount,
-      loanId: String(loan.id || ''),
-    });
-    summary.set(key, current);
+    summary.loanMutations.push(...result.mutations);
   });
   return summary;
+}
+
+async function recordManualLoanDeduction(db, options = {}) {
+  const month = String(options.month || '').trim().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return { status: 400, body: { error: 'month must be YYYY-MM' } };
+  }
+  const recordId = String(options.recordId || '').trim();
+  if (!recordId) {
+    return { status: 400, body: { error: 'Loan id is required' } };
+  }
+  const loan = await db.collection('loanRecords').findOne({ id: recordId });
+  if (!loan) {
+    return { status: 404, body: { error: 'Loan not found' } };
+  }
+  const status = String(loan.status || '').trim().toLowerCase();
+  const historyHasMonth = Boolean(findDeductionHistoryEntry(loan, month));
+  if (!isLoanCountableStatus(status) && !historyHasMonth) {
+    return { status: 400, body: { error: 'Only Active or Approved loans can take deductions' } };
+  }
+  const employeeId = String(loan.employeeId || '').trim();
+  if (!employeeId) {
+    return { status: 400, body: { error: 'Loan is missing an employee id' } };
+  }
+  const employeeRegex = new RegExp(`^${escapeRegex(employeeId)}$`, 'i');
+  const employee = await db.collection('employees').findOne({
+    $or: [{ id: employeeRegex }, { employeeId: employeeRegex }],
+  });
+  let updatedLoan;
+  try {
+    updatedLoan = applyManualLoanDeduction(loan, {
+      month,
+      date: options.date,
+      amount: options.amount,
+      employee: employee || {},
+      asOfDate: options.asOfDate,
+    });
+  } catch (error) {
+    return { status: 400, body: { error: error instanceof Error ? error.message : 'Invalid deduction' } };
+  }
+  const nowIso = new Date().toISOString();
+  await db.collection('loanRecords').updateOne(
+    { _id: loan._id },
+    {
+      $set: {
+        deductionHistory: updatedLoan.deductionHistory,
+        balance: updatedLoan.balance,
+        status: updatedLoan.status,
+        deductionStartDate: updatedLoan.deductionStartDate,
+        deductionDayOfMonth: updatedLoan.deductionDayOfMonth,
+        deductionEndDate: updatedLoan.deductionEndDate,
+        updatedAt: nowIso,
+      },
+    }
+  );
+
+  let payrollRows = await db.collection('payrollRecords').find({ employeeId: employeeRegex }).toArray();
+  let payroll = selectPayrollRowForMonth(payrollRows, month);
+  if (!payroll && typeof options.generatePayroll === 'function') {
+    await options.generatePayroll(db, {
+      payrollMonth: month,
+      force: true,
+      explicitLoanDeduction: true,
+      updateExisting: true,
+      employeeIds: [employeeId],
+      asOfDate: options.asOfDate,
+    });
+    payrollRows = await db.collection('payrollRecords').find({ employeeId: employeeRegex }).toArray();
+    payroll = selectPayrollRowForMonth(payrollRows, month);
+  }
+  if (!payroll) {
+    return { status: 409, body: { error: 'No payroll row exists for this employee and month.' } };
+  }
+
+  const freshLoans = await db.collection('loanRecords').find({ employeeId: employeeRegex }).toArray();
+  const summary = summarizeLoanMonthDeductions(freshLoans, employee || {}, month, {
+    asOfDate: options.asOfDate || nowIso.slice(0, 10),
+    explicit: false,
+  });
+  const otherMutations = summary.mutations.filter((mutation) => String(mutation.id || '') !== String(loan.id || ''));
+  if (otherMutations.length > 0) {
+    await persistLoanDeductionMutations(db, otherMutations, payroll.id);
+  }
+
+  const locked = isLockedPayrollStatus(payroll.status);
+  const asOfMonth = String(options.asOfDate || nowIso).slice(0, 7);
+  const postedEntry = findDeductionHistoryEntry(updatedLoan, month);
+  const patch = patchPayrollLoanDeduction(payroll, {
+    loanDeduction: summary.total,
+    loanBreakdown: summary.breakdown,
+    markBackdated: locked || month < asOfMonth || postedEntry?.source === 'backdate',
+  });
+  await db.collection('payrollRecords').updateOne({ _id: payroll._id }, { $set: { ...patch, updatedAt: nowIso } });
+
+  const savedBeforeStamp = await db.collection('loanRecords').findOne({ id: recordId });
+  const stampedHistory = listDeductionHistory(savedBeforeStamp).map((entry) =>
+    entry.month === month ? { ...entry, payrollId: String(payroll.id || '') } : entry
+  );
+  await db.collection('loanRecords').updateOne(
+    { _id: loan._id },
+    { $set: { deductionHistory: stampedHistory, updatedAt: nowIso } }
+  );
+
+  const savedLoan = await db.collection('loanRecords').findOne({ id: recordId });
+  const savedPayroll = await db.collection('payrollRecords').findOne({ _id: payroll._id });
+  return { status: 200, body: { ok: true, loan: savedLoan, payroll: savedPayroll } };
 }
 
 function buildDeductionFields({
@@ -520,7 +968,11 @@ async function generatePayrollForTenantDb(db, options = {}) {
   }
 
   const employees = await db.collection('employees').find({}).toArray();
-  const activeEmployees = employees.filter(isEmployeeActiveForPayroll);
+  let activeEmployees = employees.filter(isEmployeeActiveForPayroll);
+  if (Array.isArray(options.employeeIds) && options.employeeIds.length > 0) {
+    const allowed = new Set(options.employeeIds.map((id) => String(id || '').trim().toUpperCase()).filter(Boolean));
+    activeEmployees = activeEmployees.filter((employee) => allowed.has(String(employee.id || '').trim().toUpperCase()));
+  }
   const [attendanceSummary, misconductSummary, loanSummary] = await Promise.all([
     computeAttendanceSummary(db, {
       periodStart: period.periodStart,
@@ -531,6 +983,9 @@ async function generatePayrollForTenantDb(db, options = {}) {
     computeLoanDeductionSummary(db, {
       employeeIds: activeEmployees.map((employee) => employee.id),
       employees: activeEmployees,
+      payrollMonth: period.payrollMonth,
+      asOfDate,
+      explicit: Boolean(options.explicitLoanDeduction) || Boolean(payrollMonthInput),
     }),
   ]);
 
@@ -555,7 +1010,29 @@ async function generatePayrollForTenantDb(db, options = {}) {
       ],
     });
     if (existing && isLockedPayrollStatus(existing.status)) {
-      skippedExisting += 1;
+      const explicitMonth = Boolean(payrollMonthInput) || Boolean(options.explicitLoanDeduction);
+      const summaryKey = employeeId.toUpperCase();
+      const loan = loanSummary.get(summaryKey) || null;
+      if (explicitMonth && loan && toNumberValue(loan.total) > 0) {
+        const patch = patchPayrollLoanDeduction(existing, {
+          loanDeduction: loan.total,
+          loanBreakdown: loan.breakdown,
+          markBackdated: true,
+        });
+        await db.collection('payrollRecords').updateOne(
+          { _id: existing._id },
+          { $set: { ...patch, updatedAt: nowIso } }
+        );
+        const loanMutations = (loanSummary.loanMutations || []).filter(
+          (mutation) => mutation.employeeKey === summaryKey
+        );
+        if (loanMutations.length > 0) {
+          await persistLoanDeductionMutations(db, loanMutations, existing.id);
+        }
+        updated += 1;
+      } else {
+        skippedExisting += 1;
+      }
       continue;
     }
     if (existing && !updateExisting) {
@@ -584,6 +1061,10 @@ async function generatePayrollForTenantDb(db, options = {}) {
     } else {
       await db.collection('payrollRecords').insertOne(record);
       created += 1;
+    }
+    const loanMutations = (loanSummary.loanMutations || []).filter((mutation) => mutation.employeeKey === summaryKey);
+    if (loanMutations.length > 0) {
+      await persistLoanDeductionMutations(db, loanMutations, record.id);
     }
   }
 
@@ -645,6 +1126,9 @@ async function recalculateOpenPayrollForEmployee(db, { employeeId, date, compute
       computeLoanDeductionSummary(db, {
         employeeIds: [normalizedEmployeeId],
         employees: employee ? [employee] : [],
+        payrollMonth: toMonthValue(row.payrollMonth || row.month || row.period) || normalizedDate.slice(0, 7),
+        asOfDate: new Date().toISOString().slice(0, 10),
+        explicit: false,
       }),
     ]);
     const totalEarnings = toNumberValue(row.totalEarnings || row.grossPay || row.basicPay);
@@ -664,6 +1148,7 @@ async function recalculateOpenPayrollForEmployee(db, { employeeId, date, compute
       { _id: row._id },
       { $set: { ...fields, updatedAt: new Date().toISOString() } }
     );
+    await persistLoanDeductionMutations(db, loanSummary.loanMutations || [], row.id);
     updated += 1;
   }
   return { updated };
@@ -706,4 +1191,13 @@ module.exports = {
   buildDeductionFields,
   computeLoanDeductionSummary,
   computeLoanInstallmentAmount,
+  normalizeLoanDeductionSchedule,
+  deductionDateForMonth,
+  resolveLoanMonthDeduction,
+  postLoanDeduction,
+  applyManualLoanDeduction,
+  summarizeLoanMonthDeductions,
+  patchPayrollLoanDeduction,
+  recordManualLoanDeduction,
+  selectPayrollRowForMonth,
 };

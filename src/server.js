@@ -31,6 +31,8 @@ const {
   generatePayrollForTenantDb,
   runPayrollAutoGenerateForAllTenants,
   recalculateOpenPayrollForEmployee,
+  normalizeLoanDeductionSchedule,
+  recordManualLoanDeduction,
 } = require('./services/payrollAutoGenerate');
 
 const PORT = process.env.PORT || 8000;
@@ -4763,6 +4765,37 @@ app.get('/api/summary-sheet', requireAuthenticatedTenantContext, async (req, res
   }
 });
 
+app.post('/api/loans/:recordId/deductions', requireAuthenticatedTenantContext, async (req, res) => {
+  try {
+    const role = String(req.authUser?.role || '').trim().toLowerCase();
+    if (!['admin', 'tenant-admin', 'hr', 'superadmin'].includes(role)) {
+      res.status(403).json({ error: 'Only admin/HR can record loan deductions' });
+      return;
+    }
+    const result = await recordManualLoanDeduction(req.db, {
+      recordId: req.params.recordId,
+      month: req.body?.month,
+      date: req.body?.date,
+      amount: req.body?.amount,
+      asOfDate: getTodayIsoDate(),
+      generatePayroll: (db, options) =>
+        generatePayrollForTenantDb(db, {
+          ...options,
+          computeAttendanceSummary: computePayrollAttendanceSummary,
+        }),
+    });
+    if (result.status >= 400) {
+      res.status(result.status).json(result.body);
+      return;
+    }
+    invalidateTenantReadCaches(req.tenantId, 'loan-records');
+    invalidateTenantReadCaches(req.tenantId, 'payroll-management');
+    res.json(result.body);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to record loan deduction' });
+  }
+});
+
 app.post('/api/payroll/auto-generate', requireAuthenticatedTenantContext, async (req, res) => {
   try {
     const authUser = req.authUser;
@@ -5532,13 +5565,13 @@ app.post('/api/modules/:moduleId', async (req, res) => {
       incoming = prepared.record;
     }
     if (moduleId === 'loan-records') {
-      incoming = normalizeLoanApprovalRecord({
+      incoming = normalizeLoanDeductionSchedule(normalizeLoanApprovalRecord({
         ...incoming,
         departmentApproval: incoming?.departmentApproval || 'Pending',
         hrApproval: incoming?.hrApproval || 'Pending',
         managerApproval: incoming?.managerApproval || 'Pending',
         status: incoming?.status || 'Pending Department',
-      });
+      }));
     }
     if (moduleId === 'employee-management') {
       const incomingId = String(incoming?.id || '').trim().toUpperCase();
@@ -5708,6 +5741,7 @@ app.put('/api/modules/:moduleId/:recordId', async (req, res) => {
       } else {
         mergedRequest = normalizeLoanApprovalRecord(mergedRequest);
       }
+      mergedRequest = normalizeLoanDeductionSchedule(mergedRequest);
     }
     const normalized =
       moduleId === 'attendance-time'
